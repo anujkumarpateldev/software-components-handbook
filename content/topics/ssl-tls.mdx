@@ -136,6 +136,129 @@ TLS 1.3 lets a returning client send data in its very first packet (0-RTT). An a
 
 **Hardware.** AES-NI and PCLMULQDQ make AES-GCM nearly free on servers. On devices without them, ChaCha20-Poly1305 is faster, which is why TLS lets the client state a preference.
 
+## In Java <Level of="expert" />
+
+Java does **not** use OpenSSL by default. The JDK ships its own TLS implementation, written in Java: **JSSE** (Java Secure Socket Extension), provided by the `SunJSSE` provider in the `java.base` module (package `sun.security.ssl`). This one fact explains most of Java's TLS strengths and limits.
+
+### The Java TLS stack
+
+| Layer | What it is | Notes |
+|---|---|---|
+| Your code / framework | `HttpClient`, Tomcat, Netty, Jetty, Spring WebClient, JDBC drivers | Chooses JSSE or a native engine |
+| TLS protocol | **JSSE**: `SSLSocket` (blocking) and `SSLEngine` (non-blocking, bring your own I/O) | Pure Java, same code on every OS |
+| Crypto | **JCA/JCE providers**: `SunJCE` (AES, ChaCha20), `SunEC` (ECDHE, ECDSA, X25519, Ed25519), `SunRsaSign` | Pluggable: you can add BouncyCastle, a PKCS#11 HSM, or Amazon Corretto Crypto Provider |
+| Acceleration | **HotSpot intrinsics**: the JIT replaces hot crypto methods with CPU instructions (AES-NI, PCLMULQDQ for GCM, AVX-512 on newer JDKs) | Bulk encryption is close to native speed once the JIT has warmed up |
+| Trust | `$JAVA_HOME/lib/security/cacerts` (PKCS12 keystore) | Separate from the OS trust store |
+| Network | `java.net.Socket` or NIO `SocketChannel` | Ordinary kernel sockets, no kTLS |
+
+### Sending one encrypted response, inside the JVM
+
+<StepDiagram
+  title="Tomcat NIO + JSSE: writing an HTTPS response"
+  actors={['Servlet / Tomcat', 'SSLEngine', 'JCA Cipher', 'NIO / kernel']}
+  levelLabels={{ os: 'JVM / memory' }}
+  steps={[
+    {
+      from: 'Servlet / Tomcat', to: 'SSLEngine', label: 'wrap(appData)',
+      levels: {
+        overview: <p>Your servlet writes the response body. Tomcat collects the bytes and asks the <code>SSLEngine</code> to turn plain application data into TLS records.</p>,
+        protocol: <p><code>SSLEngine.wrap(src, dst)</code> cuts the data into records of up to 16 KB of plaintext. The destination buffer must be at least <code>SSLSession.getPacketBufferSize()</code> bytes (about 16.7 KB: 16 KB of data plus header, nonce and tag), or the call returns <code>BUFFER_OVERFLOW</code>.</p>,
+        os: <p>Tomcat's <code>SecureNioChannel</code> keeps a network input and output buffer for every TLS connection, about 16.7 KB each, plus application buffers. That is roughly 35 to 70 KB per idle connection. At 10,000 keep-alive connections that is several hundred MB just for TLS buffers. By default they are heap buffers; <code>socket.directSslBuffer=true</code> moves them off-heap.</p>,
+      },
+    },
+    {
+      from: 'SSLEngine', to: 'JCA Cipher', label: 'encrypt record (AES-GCM)',
+      levels: {
+        overview: <p>JSSE does not do the math itself. It asks the Java Cryptography Architecture for a cipher and lets it encrypt the record.</p>,
+        protocol: <p>JSSE calls <code>Cipher.getInstance("AES/GCM/NoPadding")</code> from the highest-priority provider, normally <code>SunJCE</code>, with a nonce built from the record sequence number.</p>,
+        os: <p>In interpreted mode this is slow Java code. After a few thousand calls, C2 compiles it and swaps in <b>intrinsics</b>: hand-written assembly stubs for AES and GHASH. That is why the first requests after startup are slower, and why TLS benchmarks on the JVM need warm-up.</p>,
+        hardware: <p>The intrinsics use AES-NI and carry-less multiply on x86, and the ARMv8 crypto extensions on Graviton and Apple silicon. Run <code>-XX:+PrintIntrinsics</code> (with <code>-XX:+UnlockDiagnosticVMOptions</code>) to see them kick in.</p>,
+      },
+    },
+    {
+      from: 'JCA Cipher', to: 'SSLEngine', label: 'ciphertext + tag',
+      levels: {
+        overview: <p>The encrypted record comes back to JSSE, ready to send.</p>,
+        os: <p>Every record allocates and copies byte arrays on the Java heap. Under high throughput this creates a steady stream of short-lived garbage. Young GCs handle it well, but it is measurable extra GC work compared to a native TLS stack.</p>,
+      },
+    },
+    {
+      from: 'SSLEngine', to: 'NIO / kernel', label: 'channel.write(netBuffer)',
+      note: 'heap buffer is copied to a direct buffer',
+      levels: {
+        overview: <p>Tomcat hands the encrypted bytes to the socket.</p>,
+        os: <p>The kernel can only read from memory that will not move, but the GC moves heap objects. So when you write a <b>heap</b> <code>ByteBuffer</code> to a channel, the JDK first copies it into a temporary <b>direct</b> buffer, cached per thread (<code>sun.nio.ch.Util</code>). With many threads and large writes this cache can grow native memory unexpectedly; cap it with <code>-Djdk.nio.maxCachedBufferSize</code>. Direct buffers avoid that copy but live outside the heap, limited by <code>-XX:MaxDirectMemorySize</code>, and do not show up in heap dumps.</p>,
+        hardware: <p>Total copies for one response with JSSE: app buffer to heap net buffer (encrypt), heap to temporary direct buffer, direct buffer to the kernel socket buffer. Native servers with kTLS can do zero user-space copies for static files. Java has no kTLS support.</p>,
+      },
+    },
+  ]}
+/>
+
+### Choosing a TLS engine in Java
+
+| Engine | Used by | Pros | Cons |
+|---|---|---|---|
+| **JSSE** (default) | Everything, out of the box | No native code, works everywhere, patched with the JDK | Slower handshakes, more GC and copies, no 0-RTT, no kTLS |
+| **OpenSSL via Tomcat Native** (tcnative) | Tomcat with `OpenSSLImplementation` | OpenSSL speed and features | Native library to install and patch; native crashes take down the JVM |
+| **OpenSSL via FFM (Panama)** | Tomcat 11 on Java 22+ | OpenSSL speed without a JNI library to build | Needs a recent JDK and a matching system OpenSSL |
+| **netty-tcnative (BoringSSL)** | Netty, gRPC-Java, Spring WebFlux, Vert.x | Fast, uses Netty's pooled direct buffers, fewer copies | Platform-specific jars; BoringSSL has no stable API |
+| **Amazon Corretto Crypto Provider** | Any JSSE app (it is a JCA provider) | Speeds up the crypto under JSSE via AWS-LC, no app changes | Only the crypto is native; JSSE still runs the protocol |
+
+<Callout type="production" title="Rule of thumb">
+For a typical Spring Boot service behind a load balancer, plain JSSE is fine: the handshake cost is paid once per keep-alive connection. Switch to an OpenSSL-based engine when you terminate many short-lived TLS connections directly on the JVM (API gateways, proxies, gRPC fan-out), or when profiling shows handshake CPU or GC from TLS buffers.
+</Callout>
+
+### JDK version history that matters
+
+| JDK | Change |
+|---|---|
+| 8 | Default for years; TLS 1.2 became the default client protocol in 8 |
+| 8u261 | TLS 1.3 backported to Java 8 |
+| 9 | Default keystore type changed from JKS to PKCS12 (JEP 229) |
+| 11 | **TLS 1.3** (JEP 332), X25519/X448 (JEP 324), ChaCha20-Poly1305 (JEP 329), standard `java.net.http.HttpClient` |
+| 12 | Server session cache gets a default limit of 20,480 entries (it was unlimited) |
+| 13 | Stateless session resumption (session tickets) in JSSE |
+| 16 / 8u291 | TLS 1.0 and 1.1 disabled by default through `jdk.tls.disabledAlgorithms` |
+| 21 | Virtual threads: blocking `SSLSocket` code scales without a thread per connection |
+| 24 | ML-KEM and ML-DSA post-quantum algorithms in the JCA (JEP 496, 497) |
+| 27 | Hybrid post-quantum key exchange X25519MLKEM768 in TLS 1.3 (JEP 527) |
+
+### Java-specific problems you will meet
+
+<Incident title="PKIX path building failed">
+`javax.net.ssl.SSLHandshakeException: PKIX path building failed: unable to find valid certification path`. The JVM uses its own `cacerts`, not the OS store. An old JDK lacks newer root CAs, a corporate proxy re-signs traffic with a private CA, or the server does not send its intermediate certificate (browsers often hide this, Java does not). Fix by updating the JDK, importing the CA into a truststore with `keytool -importcert`, and setting `-Djavax.net.ssl.trustStore`. Never "fix" it with a trust-all `TrustManager`.
+</Incident>
+
+<Incident title="Handshake fails after a JDK upgrade">
+New JDKs disable old algorithms in `java.security` (`jdk.tls.disabledAlgorithms`): TLS 1.0/1.1, 3DES, RSA keys under 2048 bits, SHA-1 signed certificates. Calls to legacy partners or old databases suddenly fail with `No appropriate protocol` or `handshake_failure`. Fix the remote side; re-enabling weak algorithms should be a documented, temporary exception.
+</Incident>
+
+<Incident title="Native memory grows, heap looks fine">
+Containers get OOM-killed while heap usage is normal. Common TLS-related causes: thousands of connections with direct SSL buffers, the per-thread temporary direct buffer cache, or netty-tcnative/OpenSSL memory outside the JVM's view. Use `-XX:NativeMemoryTracking=summary` and `jcmd <pid> VM.native_memory`, set `-XX:MaxDirectMemorySize`, and leave headroom between `-Xmx` and the container limit.
+</Incident>
+
+### Debugging and key settings
+
+```bash
+# Print the full handshake: versions, cipher suites, certificates, alerts
+-Djavax.net.debug=ssl:handshake
+
+# Restrict versions and key exchange groups (client side)
+-Djdk.tls.client.protocols=TLSv1.3,TLSv1.2
+-Djdk.tls.namedGroups=x25519,secp256r1
+
+# Custom trust store and key store
+-Djavax.net.ssl.trustStore=/etc/app/truststore.p12 -Djavax.net.ssl.trustStorePassword=...
+-Djavax.net.ssl.keyStore=/etc/app/keystore.p12   -Djavax.net.ssl.keyStorePassword=...
+
+# Native memory used by direct buffers
+-XX:MaxDirectMemorySize=512m -Djdk.nio.maxCachedBufferSize=262144
+```
+
+<Callout type="warning" title="Limitations of TLS on the JVM, in one list">
+No kTLS or sendfile zero-copy for HTTPS. No TLS 1.3 0-RTT early data in JSSE. Extra memory copies between heap and direct buffers. More GC work per record than a native stack. Slower cold handshakes until the JIT warms up. A separate trust store that drifts from the OS. All of these can be reduced with an OpenSSL/BoringSSL engine or by terminating TLS in a proxy in front of the JVM.
+</Callout>
+
 ## In production <Level of="intermediate" />
 
 **Where to terminate TLS.** Three common topologies:
@@ -262,3 +385,7 @@ Serving the leaf certificate without the intermediate chain (works in desktop br
 - [DigiCert: TLS certificate lifetimes will reduce to 47 days](https://www.digicert.com/blog/tls-certificate-lifetimes-will-officially-reduce-to-47-days)
 - [Linux kernel TLS documentation](https://docs.kernel.org/networking/tls.html)
 - [heartbleed.com](https://heartbleed.com/)
+- [JSSE Reference Guide (Oracle)](https://docs.oracle.com/en/java/javase/21/security/java-secure-socket-extension-jsse-reference-guide.html)
+- [JEP 332: TLS 1.3 in Java](https://openjdk.org/jeps/332)
+- [JEP 527: Post-Quantum Hybrid Key Exchange for TLS 1.3](https://openjdk.org/jeps/527)
+- [Apache Tomcat SSL/TLS configuration](https://tomcat.apache.org/tomcat-11.0-doc/ssl-howto.html)

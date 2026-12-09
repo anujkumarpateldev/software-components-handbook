@@ -34,10 +34,13 @@ export default function StepDiagram({
   title,
   actors,
   steps,
+  levelLabels,
 }: {
   title?: string;
   actors: string[];
   steps: DiagramStep[];
+  /** Rename depth tabs, e.g. { os: 'JVM' } for a Java-focused diagram. */
+  levelLabels?: Partial<Record<DepthLevel, string>>;
 }) {
   const [current, setCurrent] = useState(0);
   const [level, setLevel] = useState<DepthLevel>('overview');
@@ -64,8 +67,8 @@ export default function StepDiagram({
         </defs>
         {actors.map((a) => (
           <g key={a}>
-            <rect x={x(a) - 70} y={8} width={140} height={32} rx={6} className="actor-box" />
-            <text x={x(a)} y={29} textAnchor="middle" className="actor-label">{a}</text>
+            <rect x={x(a) - Math.min(70, colGap / 2 - 6)} y={8} width={Math.min(140, colGap - 12)} height={32} rx={6} className="actor-box" />
+            <text x={x(a)} y={29} textAnchor="middle" className="actor-label" style={actors.length > 3 ? { fontSize: 12 } : undefined}>{a}</text>
             <line x1={x(a)} y1={40} x2={x(a)} y2={height - 8} className="lifeline" />
           </g>
         ))}
@@ -105,7 +108,7 @@ export default function StepDiagram({
             className={l === activeLevel ? 'tab active' : 'tab'}
             onClick={() => setLevel(l)}
           >
-            {LEVEL_LABELS[l]}
+            {levelLabels?.[l] ?? LEVEL_LABELS[l]}
           </button>
         ))}
       </div>

@@ -10,7 +10,7 @@ export const tagline = 'One-sentence definition a beginner can repeat. Shown in 
 
 {/* The page title, reading time and category come from catalog.yaml.
     Sections are grouped into pillars by their headings:
-    Tech = everything before "How it works"; Internals = "How it works" and "Internals";
+    Tech = everything before "How it works"; Internals = "How it works", "Internals" and "In Java";
     Experience = "In production" and everything after. Keep these heading names. */}
 
 ## TL;DR <Level of="beginner" />
@@ -34,6 +34,18 @@ depth levels: Big picture, Protocol, OS / Kernel, Hardware.
 
 What actually happens in the process, the kernel, and on the hardware:
 system calls, memory, threads, CPU features, data structures.
+
+## In Java <Level of="expert" />
+
+Only when it applies (write "Not applicable" otherwise). How the JVM ecosystem
+implements or talks to this component, so Java engineers understand the limits:
+- Which JDK classes and third-party libraries are involved, and which one to pick.
+- What happens inside the JVM: heap vs direct (off-heap) buffers, copies,
+  threads and virtual threads, GC pressure, JIT intrinsics.
+- Memory and CPU cost per connection or per operation, with rough numbers.
+- JDK version history: which version added or removed what.
+- Key JVM flags and system properties, and how to debug.
+- Limitations compared to native implementations, and the workarounds.
 
 ## In production <Level of="intermediate" />
 
