@@ -2,7 +2,7 @@
 
 ## Workflow
 - One topic per pull request, on a branch named `topic/<topic-id>`.
-- The owner reviews and merges each PR. Do not start the next topic until the previous topic's PR is merged.
+- The owner reviews and merges each PR. After a merge, do not start a new topic until the owner says which one to do next.
 - App or template changes that are not part of a topic also go through a PR.
 
 ## Writing a topic
