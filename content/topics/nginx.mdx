@@ -1,0 +1,817 @@
+export const tagline = 'Nginx is the small, event-driven server that sits in front of a large part of the internet: it terminates TLS, serves static files, caches, and spreads requests across your application servers, handling tens of thousands of connections per CPU core.';
+
+## TL;DR <Level of="beginner" />
+
+- Nginx (pronounced "engine-x") was written in 2002–2004 by Igor Sysoev to solve the **C10K problem**: serving 10,000 simultaneous connections on one machine, which servers that used one process or thread per connection could not do.
+- It runs a **master process** and **one worker process per CPU core**. Each worker runs an **event loop** on `epoll` (Linux) or `kqueue` (BSD) and handles thousands of connections without ever blocking. An idle connection costs under 1 KB of Nginx memory (we measured 0.8 KB; Apache prefork used 159 KB).
+- It is used as a **reverse proxy** in front of Tomcat, Node.js or Python apps, a **load balancer**, a **TLS terminator**, a **static file server**, a **cache**, a **rate limiter**, and a Kubernetes **ingress controller**.
+- Measured on one 2.1 GHz core: about **90,000 small static requests per second**, but only **3,300 new TLS connections per second** with ECDSA and **1,600 with RSA**. Keep-alive and TLS session resumption decide your real capacity, not the headline number.
+- In production you never run **one** Nginx: you run at least two, behind a floating IP (keepalived), a cloud L4 load balancer, or as ingress controller replicas.
+
+## Why it exists <Level of="beginner" />
+
+### The problem: C10K
+
+In 1999 Dan Kegel wrote "The C10K problem": hardware could easily hold 10,000 network connections, but web servers could not. The most common server, **Apache httpd**, used the **prefork** model: one process per connection. Every connection, even an idle keep-alive connection or a slow mobile client, held a whole process with its own memory, and the kernel had to schedule thousands of them. Memory ran out, context switches ate the CPU, and a few hundred slow clients could take a site down.
+
+Igor Sysoev was a system administrator at **Rambler**, then one of Russia's largest web portals, and hit exactly this wall. He started Nginx in 2002 with a different design: a small number of processes that each handle **many connections at once**, using non-blocking sockets and the kernel's event notification APIs. It was released publicly on **4 October 2004**.
+
+### Why it became famous
+
+Nginx did not win because it had more features than Apache. It won because of **predictable behavior under load**:
+
+| What sites needed | What Nginx gave them |
+|---|---|
+| Survive traffic spikes and slow clients | Memory stays almost flat as connections grow; slow clients cost a few KB, not a process |
+| Serve images, CSS and JavaScript fast | `sendfile()` from the kernel page cache, tens of thousands of files per second per core |
+| Put application servers (PHP, Rails, Java) behind something | Reverse proxy with buffering: the app sees fast local requests only |
+| Spread load over several app servers | Built-in upstreams with round robin, least connections and hashing |
+| Simple, readable configuration and reloads without downtime | `nginx -s reload` starts new workers while old ones finish their requests |
+| Cheap TLS | OpenSSL in C, session caches shared between workers, HTTP/2 and later HTTP/3 |
+
+Large sites adopted it early (WordPress.com, Dropbox, Netflix's Open Connect video appliances, GitHub, Cloudflare built its first edge on it), and the "Nginx in front, app server behind" pattern became the default architecture of the 2010s.
+
+### Timeline
+
+| When | What happened |
+|---|---|
+| 2002 | Igor Sysoev starts Nginx at Rambler |
+| Oct 2004 | First public release (0.1.0), BSD-2-Clause license |
+| 2011 | Nginx, Inc. founded; version 1.0.0 released |
+| 2013 | **NGINX Plus**, the commercial edition |
+| 2015 | HTTP/2 (1.9.5), TCP/UDP load balancing (`stream`, 1.9.0), `reuseport` (1.9.1), thread pools (1.7.11) |
+| Mar 2019 | **F5 Networks acquires Nginx, Inc.** for $670 million |
+| Dec 2019 | Moscow police raid the Nginx office after Rambler claims ownership of the code |
+| 2022 | Igor Sysoev leaves; former Nginx developers start the **Angie** fork |
+| May 2023 | HTTP/3 and QUIC in mainline (1.25.0) |
+| Feb 2024 | Core developer Maxim Dounin forks **freenginx** after disagreeing with F5 over security policy |
+| Sep 2024 | Development moves to GitHub |
+| Nov 2024 | Dynamic DNS re-resolution of upstreams (`resolve`) open-sourced in 1.27.3 |
+| Aug 2025 | Native ACME (automatic Let's Encrypt certificates) module, `nginx-acme` |
+| Nov 2025 | Kubernetes announces the retirement of the community **ingress-nginx** controller (March 2026) |
+| Apr 2026 | 1.30 stable with Encrypted ClientHello; 1.31 mainline adds an HTTP forward proxy |
+| Nov 2026 | Current releases: **1.30.8 stable** and **1.31.10 mainline** (23 November 2026) |
+
+## Mental model and architecture <Level of="beginner" />
+
+Compare two restaurants:
+
+- **Apache prefork / thread-per-request** has **one waiter per table**. While a guest reads the menu for ten minutes, their waiter stands there. 1,000 tables need 1,000 waiters.
+- **Nginx** has **one very fast waiter per section** who never waits. They take an order, hand it to the kitchen, move to the next table that raised a hand, and come back when the food is ready. A few waiters serve thousands of tables.
+
+```text
+                         ┌───────────────────────────────┐
+                         │ master process (root)         │
+                         │ reads config, binds ports,    │
+                         │ starts/stops workers, reloads │
+                         └───────┬──────────┬────────────┘
+                     fork()      │          │
+          ┌──────────────────────┘          └──────────────────────┐
+┌─────────▼──────────┐ ┌────────────────────┐ ┌────────────────────▼┐
+│ worker 0 (CPU 0)   │ │ worker 1 (CPU 1)   │ │ worker N (CPU N)    │
+│ event loop: epoll  │ │ event loop: epoll  │ │ event loop: epoll   │
+│ 1000s of conns     │ │ 1000s of conns     │ │ 1000s of conns      │
+└─────────┬──────────┘ └─────────┬──────────┘ └──────────┬──────────┘
+          └──────────── shared memory zones ─────────────┘
+           (TLS session cache, cache keys, rate-limit counters, upstream state)
+   + cache manager / cache loader processes when proxy_cache is used
+```
+
+The configuration is a tree of **contexts**:
+
+| Context | Holds |
+|---|---|
+| main | `worker_processes`, `user`, `pid`, `error_log` |
+| `events` | `worker_connections`, the event method |
+| `http` | Everything HTTP: `server` blocks, `upstream` blocks, caches, logs |
+| `server` | One virtual host: `listen`, `server_name`, TLS certificates |
+| `location` | Rules for a URL prefix or regex: serve files, proxy, cache, limit |
+| `upstream` | A named pool of backend servers with an algorithm and keep-alive |
+| `stream` | Layer 4 TCP and UDP proxying (databases, MQTT, DNS) |
+
+### Example: one Nginx in front of three Tomcats
+
+The most common Java setup. Nginx terminates TLS, serves static files itself, and spreads API requests over three Tomcat (or Spring Boot) instances over plain HTTP with a pool of keep-alive connections:
+
+```nginx
+worker_processes auto;                 # one worker per CPU core
+events { worker_connections 10240; }
+
+http {
+    upstream tomcats {
+        least_conn;                    # send to the Tomcat with fewest active requests
+        server 10.0.1.11:8080 max_fails=3 fail_timeout=10s;
+        server 10.0.1.12:8080 max_fails=3 fail_timeout=10s;
+        server 10.0.1.13:8080 max_fails=3 fail_timeout=10s;
+        server 10.0.1.14:8080 backup;  # only used when all others are down
+        keepalive 64;                  # idle connections kept open to Tomcats, per worker
+        keepalive_timeout 50s;         # shorter than Tomcat's keepAliveTimeout (see In Java)
+    }
+
+    server {
+        listen 443 ssl;
+        http2 on;
+        server_name shop.example.com;
+        ssl_certificate     /etc/nginx/tls/shop.crt;
+        ssl_certificate_key /etc/nginx/tls/shop.key;
+
+        location /static/ {            # Nginx serves these; Tomcat never sees them
+            root /var/www/shop;
+            expires 30d;
+        }
+
+        location / {
+            proxy_pass http://tomcats;
+            proxy_http_version 1.1;    # required for upstream keep-alive
+            proxy_set_header Connection "";
+            proxy_set_header Host              $host;
+            proxy_set_header X-Real-IP         $remote_addr;
+            proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_connect_timeout 2s;
+            proxy_read_timeout 30s;
+            proxy_next_upstream error timeout http_502 http_503;
+        }
+    }
+}
+```
+
+When one Tomcat dies, Nginx sees the connection error, retries the request on another Tomcat (for idempotent methods), and stops sending to the dead one for `fail_timeout`. When you deploy, you take Tomcats out one by one and users notice nothing.
+
+## How it works, step by step <Level of="intermediate" />
+
+Three views: a request **through Nginx to a Tomcat**, what one worker's **event loop** does, and how a **static file** is served.
+
+<DiagramTabs tabs={[
+  {
+    label: '1. Nginx → three Tomcats',
+    content: (
+      <StepDiagram
+        title="One HTTPS request through Nginx to a Tomcat pool"
+        actors={['Browser', 'Nginx worker', 'Upstream pool', 'Tomcat 2']}
+        steps={[
+          {
+            from: 'Browser', to: 'Nginx worker', label: 'TLS handshake + GET /api/cart',
+            note: 'terminated in OpenSSL',
+            levels: {
+              overview: <p>The browser connects to Nginx, not to Tomcat. Nginx does the TLS handshake and decrypts the request.</p>,
+              protocol: <p>With HTTP/2, many requests share this one connection as streams. Session resumption (tickets or the shared <code>ssl_session_cache</code>) skips the expensive part of the handshake for returning clients.</p>,
+              os: <p>The kernel accepted the connection on the listening socket; with <code>reuseport</code>, each worker has its own listening socket and the kernel spreads new connections across workers by hash.</p>,
+              hardware: <p>The ECDHE key exchange and certificate signature run on the worker's CPU core. AES-GCM record encryption uses AES-NI instructions.</p>,
+            },
+          },
+          {
+            from: 'Nginx worker', to: 'Nginx worker', label: 'parse, match server + location',
+            levels: {
+              overview: <p>Nginx reads the request headers and decides which rule applies: <code>/static/</code> is served from disk, everything else goes to the Tomcat pool.</p>,
+              protocol: <p>The request goes through phases: rewrite, access checks (<code>allow</code>, <code>auth_request</code>, <code>limit_req</code>), then the content handler (here the proxy module).</p>,
+              os: <p>Headers are parsed in place in a 1 KB buffer (<code>client_header_buffer_size</code>), growing to <code>large_client_header_buffers</code> only when needed. If not all headers have arrived, the worker goes back to the event loop and continues when more bytes come.</p>,
+            },
+          },
+          {
+            from: 'Nginx worker', to: 'Upstream pool', label: 'least_conn → Tomcat 2, reuse idle connection',
+            levels: {
+              overview: <p>Nginx picks the Tomcat with the fewest active requests and reuses an already-open connection to it, so there is no new TCP handshake.</p>,
+              protocol: <p>The request is forwarded as HTTP/1.1 with <code>X-Forwarded-For</code> and <code>X-Forwarded-Proto: https</code>. Without <code>keepalive</code> in the upstream, Nginx would open and close a TCP connection to Tomcat for every request.</p>,
+              os: <p>The upstream connection is a non-blocking socket registered in the same epoll set. Least-connections counts are kept in shared memory only if the upstream has a <code>zone</code>; otherwise each worker balances on its own view.</p>,
+            },
+          },
+          {
+            from: 'Upstream pool', to: 'Tomcat 2', label: 'HTTP/1.1 over LAN',
+            note: 'Tomcat worker thread held only for this',
+            levels: {
+              overview: <p>Tomcat receives a complete, fast request from a nearby machine and runs your controller. Its worker thread is not held by the slow mobile network.</p>,
+              protocol: <p>The request body was already fully read by Nginx (<code>proxy_request_buffering on</code>), so Tomcat reads it at LAN speed.</p>,
+            },
+          },
+          {
+            from: 'Tomcat 2', to: 'Nginx worker', label: 'response buffered by Nginx',
+            levels: {
+              overview: <p>Nginx quickly takes the whole response from Tomcat, freeing the Tomcat thread, then sends it to the browser at whatever speed the browser can receive.</p>,
+              protocol: <p>With <code>proxy_buffering on</code>, the response is stored in memory buffers (<code>proxy_buffers 8 4k|8k</code>) and, if larger, in a temporary file. Gzip or Brotli compression happens in the output filter chain.</p>,
+              os: <p>While waiting for Tomcat, the worker serves other connections. Nothing blocks: each step that would wait returns to <code>epoll_wait()</code>.</p>,
+            },
+          },
+          {
+            from: 'Nginx worker', to: 'Browser', label: '200 OK (encrypted), access log',
+            levels: {
+              overview: <p>The response is encrypted and sent. The connection stays open for the next request.</p>,
+              os: <p>The access log line is written with a buffered <code>write()</code> (use <code>access_log ... buffer=64k flush=1s</code> at high rates). Request memory is freed in one go by destroying the request's memory pool.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '2. The event loop',
+    content: (
+      <StepDiagram
+        title="One iteration of a worker's event loop"
+        actors={['Kernel (epoll)', 'Worker loop', 'Handlers', 'Timers']}
+        levelLabels={{ os: 'Kernel / OS' }}
+        steps={[
+          {
+            from: 'Worker loop', to: 'Kernel (epoll)', label: 'epoll_wait(timeout = next timer)',
+            levels: {
+              overview: <p>The worker asks the kernel: "which of my thousands of connections have something to do?" and sleeps until at least one does or the next timeout is due.</p>,
+              os: <p>Sockets are registered once with <code>EPOLLIN | EPOLLOUT | EPOLLET</code> (edge-triggered). <code>epoll_wait()</code> costs time proportional to the number of <b>ready</b> sockets, not the total, which is why 10,000 idle connections cost almost nothing.</p>,
+            },
+          },
+          {
+            from: 'Kernel (epoll)', to: 'Worker loop', label: 'ready list: 37 events',
+            levels: {
+              overview: <p>The kernel returns only the connections that are ready: new data arrived, a send buffer has space again, or a new connection is waiting.</p>,
+              hardware: <p>The NIC raised an interrupt, the kernel's network stack processed the packets in softirq context and marked the sockets ready. The worker does not poll anything.</p>,
+            },
+          },
+          {
+            from: 'Worker loop', to: 'Handlers', label: 'call read/write handler per event',
+            note: 'each handler runs until EAGAIN',
+            levels: {
+              overview: <p>For each ready connection, the worker calls the function waiting for it: parse headers, read a body chunk, forward to upstream, send more of a response.</p>,
+              protocol: <p>Handlers are state machines. A handler reads all available bytes, does as much work as possible, and returns. When the socket has no more data, it simply waits for the next event.</p>,
+              os: <p>Every socket is non-blocking: <code>recv()</code> returns <code>EAGAIN</code> instead of sleeping. A handler that blocked (a slow disk read, a blocking DNS lookup in a module) would freeze every connection on this worker, which is why Nginx uses its own async resolver and optional thread pools.</p>,
+            },
+          },
+          {
+            from: 'Worker loop', to: 'Timers', label: 'expire timeouts',
+            levels: {
+              overview: <p>Then the worker checks timeouts: idle keep-alive connections to close, clients too slow to send headers, upstreams that did not answer.</p>,
+              os: <p>Timers live in a red-black tree keyed by expiry time, so finding the next one is O(log n). The earliest timer becomes the <code>epoll_wait()</code> timeout of the next iteration.</p>,
+            },
+          },
+          {
+            from: 'Worker loop', to: 'Kernel (epoll)', label: 'back to epoll_wait()',
+            levels: {
+              overview: <p>The loop repeats, many thousands of times per second. One worker per core, no locks between requests, no context switches between connections.</p>,
+              hardware: <p>Pinning workers to cores (<code>worker_cpu_affinity auto</code>) keeps each worker's data in its core's L1/L2 caches.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '3. Serving a static file',
+    content: (
+      <StepDiagram
+        title="Static file: from disk to network without copying through Nginx"
+        actors={['Browser', 'Nginx worker', 'Page cache', 'NIC']}
+        levelLabels={{ os: 'Kernel / OS' }}
+        steps={[
+          {
+            from: 'Browser', to: 'Nginx worker', label: 'GET /static/app.3f9a.js',
+            levels: {
+              overview: <p>The request matches <code>location /static/</code>, which maps URLs to files on disk with <code>root</code>.</p>,
+              protocol: <p>If the browser sent <code>If-None-Match</code> or <code>If-Modified-Since</code> and the file has not changed, Nginx answers <code>304 Not Modified</code> with no body.</p>,
+            },
+          },
+          {
+            from: 'Nginx worker', to: 'Page cache', label: 'open() + fstat() (or open_file_cache hit)',
+            levels: {
+              overview: <p>Nginx opens the file and reads its size and modification time to build the headers (<code>Content-Length</code>, <code>ETag</code>, <code>Last-Modified</code>).</p>,
+              os: <p>With <code>open_file_cache</code>, file descriptors and metadata are cached per worker, saving the <code>open()</code> and <code>stat()</code> system calls on hot files.</p>,
+            },
+          },
+          {
+            from: 'Nginx worker', to: 'NIC', label: 'headers (TCP_CORK) + sendfile()',
+            note: 'zero copy: bytes never enter user space',
+            levels: {
+              overview: <p>Nginx writes the headers and asks the kernel to send the file directly from its memory cache to the network.</p>,
+              os: <p><code>tcp_nopush on</code> sets <code>TCP_CORK</code> so headers and the first file bytes go out in full packets. <code>sendfile()</code> moves pages from the page cache to the socket without copying them into Nginx's memory. Large files are sent in chunks (<code>sendfile_max_chunk</code>, 2 MB) so one big download does not monopolize the worker.</p>,
+              hardware: <p>With scatter-gather DMA and checksum offload, the NIC reads the file pages directly from RAM. We measured 4.9 GB/s of 100 KB files from one core.</p>,
+            },
+          },
+          {
+            from: 'NIC', to: 'Browser', label: 'file bytes on the wire',
+            levels: {
+              overview: <p>The browser receives the file and caches it for as long as <code>Cache-Control</code> allows.</p>,
+              os: <p>With TLS, plain <code>sendfile()</code> is impossible because bytes must be encrypted; Nginx reads the file and calls <code>SSL_write()</code>. With <code>ssl_conf_command Options KTLS</code> on Linux, the kernel encrypts (kTLS), and <code>sendfile()</code> works again.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+]} />
+
+## Internals: system and OS level <Level of="expert" />
+
+### Why Nginx is fast
+
+1. **No thread or process per connection.** A connection is a small C struct plus buffers, not a stack. There are no context switches between connections, only a loop on one core.
+2. **The kernel does the waiting.** `epoll` (Linux), `kqueue` (BSD, macOS) and event ports (Solaris) report only ready sockets, so cost scales with activity, not with connection count.
+3. **Memory pools.** Each connection and each request gets a pool; allocations are bump-pointer fast and freed all at once at the end. Idle keep-alive connections give their request buffers back, which is why an idle connection costs under 1 KB.
+4. **Zero copy.** `sendfile()`, `TCP_CORK`, and `writev()` of buffer chains avoid copying data through user space.
+5. **Shared-nothing workers.** Workers do not lock against each other on the request path. Only shared memory zones (TLS session cache, cache index, `limit_req` counters) use short spinlocks.
+6. **C and OpenSSL.** No garbage collector, no interpreter; TLS uses the same optimized assembly as other native servers.
+7. **Spread connections across workers.** `listen ... reuseport` gives each worker its own accept queue (`SO_REUSEPORT`), avoiding a thundering herd on one queue.
+
+### Where Nginx can still block
+
+The event model has one weakness: **anything blocking stalls every connection on that worker**. The usual culprits:
+
+- **Disk reads that miss the page cache** (large media libraries, slow network storage). Fix: `aio threads;` sends reads to a thread pool (since 1.7.11).
+- **Blocking code in modules**: a slow Lua script in OpenResty, a blocking third-party module.
+- **Writing logs to slow disks**: buffer them, or send to syslog.
+- **CPU-heavy work**: thousands of new TLS handshakes per second, regex-heavy rewrites, gzip at level 9.
+
+### Reloads and upgrades without downtime
+
+`nginx -s reload` (SIGHUP) makes the master parse the new configuration, open new listening sockets if needed, and start **new workers**. Old workers stop accepting, finish their in-flight requests, and exit. No connection is refused. Long-lived connections (WebSockets, gRPC streams) keep old workers alive until `worker_shutdown_timeout`, which is why frequent reloads in Kubernetes ingress controllers can pile up old workers and memory.
+
+Upgrading the binary works the same way: SIGUSR2 starts a new master with the new binary sharing the listening sockets, then SIGQUIT to the old master.
+
+### How many requests can Nginx handle?
+
+The honest answer: it depends on **what each request costs**, and the expensive things are **new TLS handshakes** and **the backend**, not Nginx's HTTP parsing. We measured one Nginx 1.24 worker pinned to one core of a 2.1 GHz Xeon cloud VM, with `wrk` on other cores, over loopback ([scripts and raw results](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/nginx-benchmarks)):
+
+<CostBars unit="requests/s" rows={[
+  { label: 'Static 1 KB file, keep-alive, 2 workers', value: 203000, tone: 'good', note: '2 cores' },
+  { label: 'Static 1 KB file, keep-alive, 1 worker', value: 93000, tone: 'good', note: 'worker at 99% CPU' },
+  { label: 'proxy_cache HIT (response from cache)', value: 69000, tone: 'good', note: 'Tomcats not touched' },
+  { label: 'HTTPS 1 KB, keep-alive (ECDSA)', value: 68800, tone: 'good', note: 'encryption only' },
+  { label: 'Plain HTTP, new TCP connection per request', value: 51700, tone: 'good' },
+  { label: 'Static 100 KB file, keep-alive', value: 51400, tone: 'good', note: '4.9 GB/s via sendfile' },
+  { label: 'Reverse proxy to 3 Tomcats (keep-alive pool)', value: 30000, tone: 'warn', note: 'two connections per request' },
+  { label: 'New TLS 1.3 connection per request, ECDSA P-256', value: 3300, tone: 'bad', note: 'full handshake each time' },
+  { label: 'New TLS 1.3 connection per request, RSA-2048', value: 1600, tone: 'bad', note: 'RSA signing dominates' },
+]} />
+
+Rules of thumb from these numbers:
+
+- **Per core**, plan for tens of thousands of simple proxied requests per second, and **a few thousand full TLS handshakes** (ECDSA) or about 1,500 (RSA-2048). Workers scale roughly linearly with cores until the network card or the kernel becomes the limit.
+- **TLS handshakes are 20 to 50 times more expensive than requests.** Keep-alive, HTTP/2, session tickets and ECDSA certificates are the biggest capacity levers.
+- **The backend is usually the real limit.** One Tomcat answered 51,500 trivial requests/s directly; real controllers that touch a database answer hundreds to a few thousand. Nginx rarely is the bottleneck in front of real applications.
+- **Caching beats everything.** A `proxy_cache` hit cost less than half of a proxied request and never reached Tomcat.
+- These are loopback, best-case numbers with tiny responses. Real networks add packet processing, interrupts and bandwidth limits.
+
+### Limits you will hit
+
+| Limit | Default | What happens | Fix |
+|---|---|---|---|
+| `worker_connections` | 512 (1024 in packaged configs) | "worker_connections are not enough" in the error log | Raise to 10,000+; a proxied request uses **two** connections |
+| Open files | `ulimit -n` 1024 on many systems | "Too many open files" | `worker_rlimit_nofile`, systemd `LimitNOFILE` |
+| Listen backlog | 511 | Connection drops in bursts | `listen ... backlog=4096` plus `net.core.somaxconn` |
+| Ephemeral ports to upstreams | about 28,000 per destination IP and port | "cannot assign requested address" | Upstream `keepalive`, more backend IPs, `proxy_bind` with multiple source IPs |
+| `client_max_body_size` | 1 MB | `413 Request Entity Too Large` | Raise for upload endpoints only |
+| `large_client_header_buffers` | 4 × 8 KB | `400` for big cookies or JWTs | Raise carefully |
+
+## In Java <Level of="expert" />
+
+Nginx is written in C, so this section covers what Java developers need when **Java runs behind Nginx**, and how Java's own event-loop servers compare.
+
+**1. Tell Tomcat it is behind a proxy.** Tomcat sees Nginx's IP and plain HTTP. Without help, `request.getRemoteAddr()` returns the proxy IP, `request.isSecure()` is false, and Spring redirects to `http://`. Configure `RemoteIpValve` (standalone Tomcat) or, in Spring Boot:
+
+```properties
+server.forward-headers-strategy=native        # uses Tomcat's RemoteIpValve
+server.tomcat.remoteip.internal-proxies=10\\.0\\.\\d{1,3}\\.\\d{1,3}   # trust only your Nginx subnet
+server.tomcat.remoteip.protocol-header=X-Forwarded-Proto
+```
+
+Only trust `X-Forwarded-For` from your own proxies, or clients can spoof their IP.
+
+**2. Match keep-alive timeouts, or get random 502s.** Nginx keeps idle connections to Tomcat in its upstream pool. If Tomcat closes an idle connection at the same moment Nginx sends a request on it, Nginx gets a reset and logs "upstream prematurely closed connection". Idempotent requests are retried, but a `POST` becomes a `502`. Make Nginx give up first:
+
+| Setting | Default | Recommendation |
+|---|---|---|
+| Nginx upstream `keepalive_timeout` | 60 s | Lower than Tomcat's, for example 50 s |
+| Tomcat `keepAliveTimeout` | = `connectionTimeout` (60 s; 20 s in stock `server.xml`) | Higher than Nginx's |
+| Tomcat `maxKeepAliveRequests` | 100 | Raise (or `-1`) so Tomcat does not keep closing pooled connections |
+| Nginx upstream `keepalive_requests` | 1,000 | Fine; recycles connections slowly |
+
+**3. Buffering and streaming.** Nginx buffers responses by default, which is great for normal responses and wrong for Server-Sent Events, Spring `SseEmitter`, `StreamingResponseBody` and long polling. Either set `proxy_buffering off` on those locations, or send the header `X-Accel-Buffering: no` from Java. WebSockets need `proxy_set_header Upgrade $http_upgrade` and `Connection "upgrade"`.
+
+**4. Let Nginx send big files with `X-Accel-Redirect`.** Instead of streaming a large download through a Tomcat thread and the JVM heap, the Java code checks permissions and returns only a header; Nginx then serves the file with `sendfile()` from an `internal` location:
+
+```java
+@GetMapping("/invoices/{id}.pdf")
+ResponseEntity<Void> invoice(@PathVariable long id, Principal user) {
+    Invoice inv = invoices.findOwnedBy(id, user.getName());      // authorization in Java
+    return ResponseEntity.ok()
+        .header("X-Accel-Redirect", "/protected/" + inv.storagePath())
+        .header(HttpHeaders.CONTENT_TYPE, "application/pdf")
+        .build();                                                 // no body: thread free in ms
+}
+```
+
+```nginx
+location /protected/ {
+    internal;                       # cannot be requested directly by clients
+    alias /data/invoices/;
+}
+```
+
+**5. Body size limits in two places.** Nginx's `client_max_body_size` (1 MB) and Spring's `spring.servlet.multipart.max-file-size` (1 MB) both reject uploads. Raise both for upload endpoints, and remember that Nginx buffers the whole body to disk before Tomcat sees it.
+
+**6. Java's own event-loop servers.** The Nginx architecture exists in Java as **Netty**: a "boss" event loop accepts connections and a few "worker" event loops (one per core) run non-blocking handlers on `epoll` (Netty's native transport) or NIO selectors. Spring WebFlux, Spring Cloud Gateway, Zuul 2, gRPC-Java and Vert.x are built on it. The differences from Nginx:
+
+| | Nginx | Java gateway on Netty (e.g. Spring Cloud Gateway) |
+|---|---|---|
+| Per-connection memory | under 1 KB idle | several KB: channel objects, pipeline, pooled buffers |
+| Buffers | C memory pools | pooled direct `ByteBuf`s outside the heap (`-XX:MaxDirectMemorySize`, leak detection) |
+| Pauses | none | GC pauses stop all event loops at once (use G1 or ZGC) |
+| TLS | OpenSSL | JDK JSSE, or `netty-tcnative` (BoringSSL) for OpenSSL-level speed |
+| Startup and footprint | milliseconds, a few MB | JVM warm-up (JIT), 100s of MB |
+| Extending | C modules, Lua (OpenResty), njs | Plain Java: filters with full access to your libraries |
+
+The rule of thumb: put **Nginx (or a cloud load balancer) at the edge** for TLS, static files and buffering, and use a Java gateway only when you need routing logic written in Java (authentication with your libraries, request aggregation). Blocking calls inside a Netty event loop are the Java version of Nginx's "blocking stalls everything" problem.
+
+## Advanced deep dives <Level of="expert" />
+
+<DeepDive title="Why one Nginx worker holds 10,000 connections and Apache prefork can't" question="1,000 visitors keep their connections open. Apache prefork needs 1,000 processes, Nginx needs one. Where does the difference actually come from?">
+
+The difference is **what a waiting connection costs**. In a process-per-connection server, a waiting connection is a whole process: its stack, its heap, its copy-on-write pages, and an entry in the scheduler. In Nginx, a waiting connection is a small struct and an entry in the epoll set.
+
+**Measured:** we opened 1,000 idle HTTP keep-alive connections to each server on the same VM and summed the PSS (proportional set size, which splits shared memory fairly) of all server processes ([scripts](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/nginx-benchmarks)):
+
+<CostBars unit="KB of memory per idle connection" rows={[
+  { label: 'Apache httpd 2.4.58, prefork MPM (2 modules only)', value: 159, tone: 'bad', note: '1,023 new processes' },
+  { label: 'Nginx 1.24, one worker', value: 0.8, tone: 'good', note: 'still 2 processes' },
+]} />
+
+With 10,000 connections Nginx's worker grew from 11.8 MB to 17.2 MB in total (0.54 KB each). The same 10,000 connections on that minimal Apache would need about 1.6 GB, and a real prefork server with `mod_php` uses several MB per process. Kernel socket buffers are extra for both and the same for both.
+
+<DiagramTabs tabs={[
+  {
+    label: '(a) Process per connection',
+    content: (
+      <StepDiagram
+        title="(a) Apache prefork: every connection owns a process"
+        actors={['Clients', 'Kernel', 'Apache child 1', 'Apache child 1000']}
+        levelLabels={{ os: 'Kernel / OS' }}
+        steps={[
+          { from: 'Clients', to: 'Kernel', label: '1,000 connections', levels: { overview: <p>Each new connection is handed to a free child process. If none is free, Apache forks more, up to <code>MaxRequestWorkers</code>.</p>, os: <p>Forking costs page-table copies and copy-on-write faults. In our test, 1,000 connections created 1,023 processes.</p> } },
+          { from: 'Kernel', to: 'Apache child 1', label: 'blocking read() on its socket', note: 'process sleeps, memory stays', levels: { overview: <p>Child 1 waits for its client to send the next request. It can do nothing else meanwhile.</p>, os: <p>The process sleeps in <code>read()</code> or <code>poll()</code> on one socket. Its 159 KB (much more with real modules) stays allocated during the whole keep-alive period.</p> } },
+          { from: 'Kernel', to: 'Apache child 1000', label: 'same, 1,000 times', levels: { overview: <p>Memory grows linearly with connections. When <code>MaxRequestWorkers</code> is reached, new visitors queue, even if all existing connections are idle.</p>, os: <p>When many become active at once, the scheduler switches between hundreds of processes, each switch costing microseconds and flushing CPU caches and TLB entries.</p>, hardware: <p>Hundreds of working sets compete for a few MB of L2/L3 cache, so each request runs with cold caches.</p> } },
+          { from: 'Clients', to: 'Apache child 1', label: 'slow client attack (Slowloris)', levels: { overview: <p>An attacker who opens a few hundred connections and sends one header byte every few seconds can occupy all processes with almost no bandwidth.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '(b) Event loop',
+    content: (
+      <StepDiagram
+        title="(b) Nginx: one worker multiplexes all connections"
+        actors={['Clients', 'Kernel', 'Nginx worker']}
+        levelLabels={{ os: 'Kernel / OS' }}
+        steps={[
+          { from: 'Clients', to: 'Kernel', label: '1,000 connections', levels: { overview: <p>Connections are accepted and added to the worker's epoll set. No process or thread is created.</p>, os: <p>Each connection costs an <code>ngx_connection_t</code>, read and write event structs (preallocated for <code>worker_connections</code> at startup), and a small pool.</p> } },
+          { from: 'Kernel', to: 'Nginx worker', label: 'epoll_wait → only ready sockets', levels: { overview: <p>The worker sleeps once for all connections, and wakes up only for those that have data.</p>, os: <p>Idle keep-alive connections free their request buffers and hold only a tiny buffer for the next request's first bytes: 0.54 to 0.8 KB measured.</p> } },
+          { from: 'Nginx worker', to: 'Clients', label: 'run ready handlers, never block', levels: { overview: <p>Requests that are ready are processed back to back on one core, with no context switches between them.</p>, hardware: <p>One process per core keeps a small, hot working set in that core's caches.</p> } },
+          { from: 'Clients', to: 'Nginx worker', label: 'slow clients cost timers, not processes', levels: { overview: <p>A slow client is just a connection that is rarely ready. <code>client_header_timeout</code> and <code>client_body_timeout</code> (60 s) close it eventually, and <code>limit_conn</code> caps connections per IP.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+**The trade-off.** The event model is harder to program: every module must be written as non-blocking state machines, and one blocking call hurts thousands of users. That is why Apache added the **event MPM** (default since 2.4), why PHP moved to PHP-FPM behind Nginx, and why Java servers moved from thread-per-connection to NIO pollers (Tomcat) and event loops (Netty).
+
+</DeepDive>
+
+<DeepDive title="90,000 requests per second, or 3,000? What really decides Nginx's capacity" question="A benchmark says one core does 90,000 requests/s. In production, Nginx is at 100% CPU at 3,000. Which number is lying?">
+
+Neither. They measure different work. A request on an **existing** connection costs a few system calls and some parsing. A request on a **new TLS connection** also costs a TCP handshake, an ECDHE key exchange and a certificate signature, which is 20 to 50 times more CPU than the request itself.
+
+<DiagramTabs tabs={[
+  {
+    label: '(a) Keep-alive request',
+    content: (
+      <StepDiagram
+        title="(a) Request on an existing TLS connection: about 11 µs of CPU"
+        actors={['Client', 'Nginx worker', 'Page cache']}
+        steps={[
+          { from: 'Client', to: 'Nginx worker', label: 'encrypted GET (one TLS record)', levels: { overview: <p>The connection and keys already exist. The worker wakes, reads one record and decrypts it with AES-GCM.</p>, os: <p>One <code>recv()</code>, AES-GCM decryption at gigabytes per second (AES-NI), header parsing.</p> } },
+          { from: 'Nginx worker', to: 'Page cache', label: 'cached file / cached response', levels: { overview: <p>The response comes from memory: the page cache, <code>open_file_cache</code> or <code>proxy_cache</code>.</p> } },
+          { from: 'Nginx worker', to: 'Client', label: 'encrypted 200 OK', note: '68,800 req/s per core', levels: { overview: <p>One encrypt and one <code>send()</code>. 1 second ÷ 68,800 ≈ 14.5 µs per request including the client side of the loopback.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '(b) New TLS connection',
+    content: (
+      <StepDiagram
+        title="(b) New TLS 1.3 connection per request: about 300 µs of CPU"
+        actors={['Client', 'Kernel', 'Nginx worker']}
+        steps={[
+          { from: 'Client', to: 'Kernel', label: 'SYN / SYN-ACK / ACK', levels: { overview: <p>A TCP handshake, done by the kernel. Cheap on CPU (plain HTTP with a new connection per request still did 51,700 req/s), but one round trip of latency.</p> } },
+          { from: 'Client', to: 'Nginx worker', label: 'ClientHello (key share)', levels: { overview: <p>The worker accepts the connection and allocates an OpenSSL <code>SSL</code> object and buffers.</p> } },
+          { from: 'Nginx worker', to: 'Client', label: 'ServerHello + certificate + signature', note: 'X25519 + ECDSA or RSA sign', levels: { overview: <p>The worker computes the ECDHE shared secret and signs the handshake with the certificate's private key. This is where the CPU goes.</p>, os: <p>From the SSL/TLS topic's <code>openssl speed</code> numbers on the same CPU type: X25519 ≈ 36 µs, ECDSA P-256 sign ≈ 23 µs, RSA-2048 sign ≈ 333 µs, plus key schedule, certificate encoding, allocations and the extra system calls.</p> } },
+          { from: 'Client', to: 'Nginx worker', label: 'Finished + GET', levels: { overview: <p>Only now can the real request be served, and then the connection closes and the next client starts over.</p> } },
+          { from: 'Nginx worker', to: 'Client', label: '200 OK, close', note: '3,300 req/s (ECDSA), 1,600 (RSA)', levels: { overview: <p>1 second ÷ 3,300 ≈ 300 µs of worker CPU per connection with ECDSA, and ≈ 620 µs with RSA-2048.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+<CostBars unit="µs of Nginx CPU per request (1 ÷ measured req/s on one core)" rows={[
+  { label: 'Keep-alive, static 1 KB, HTTP', value: 10.8, tone: 'good' },
+  { label: 'Keep-alive, static 1 KB, HTTPS', value: 14.5, tone: 'good' },
+  { label: 'Keep-alive, proxied to Tomcat', value: 33, tone: 'warn', note: 'two connections, two parses' },
+  { label: 'New TLS 1.3 connection, ECDSA P-256', value: 300, tone: 'bad' },
+  { label: 'New TLS 1.3 connection, RSA-2048', value: 620, tone: 'bad' },
+]} />
+
+**What to do in production:**
+- **Keep connections open.** Long `keepalive_timeout` toward clients (HTTP/1.1), HTTP/2 or HTTP/3 so a page's 80 requests share one connection, and `keepalive` toward upstreams.
+- **Resume sessions.** `ssl_session_cache shared:SSL:50m` (about 4,000 sessions per MB) and session tickets with keys **shared and rotated across all Nginx instances**, otherwise a client resuming on a different instance does a full handshake.
+- **Use ECDSA certificates** (optionally with RSA as a fallback for old clients: Nginx can load both).
+- **Watch for reconnect storms.** After a deploy, an Nginx restart or a load balancer failover, every client reconnects at once and you are suddenly in case (b). Size for that, not for the steady state.
+- **Measure what matters**: `$ssl_session_reused` in the access log tells you the share of resumed handshakes.
+
+</DeepDive>
+
+## In production <Level of="intermediate" />
+
+### One Nginx or more?
+
+**Never one.** A single Nginx is a single point of failure for everything behind it, and you cannot patch or restart it without downtime. Production setups use one of these patterns:
+
+| Pattern | How it works | Typical use |
+|---|---|---|
+| **Active-passive pair** | Two Nginx servers share a virtual IP with **keepalived** (VRRP). If the active one dies, the passive one takes the IP in 1 to 3 seconds | On-premises, small and medium sites |
+| **Active-active behind L4** | N identical Nginx servers behind a cloud **network load balancer** (AWS NLB, GCP passthrough LB), ECMP routers, or DNS | Cloud deployments, horizontal scaling |
+| **Anycast edge** | The same IP announced by BGP from many data centers, each with many proxies | CDNs and large platforms |
+| **Kubernetes ingress** | 2 or more ingress controller pods behind a `Service` of type `LoadBalancer`, with anti-affinity and a PodDisruptionBudget | Most Kubernetes clusters |
+| **Two tiers** | Edge tier (TLS, WAF, cache, rate limits) → per-service or sidecar Nginx next to the app (static files, buffering) | Large organizations |
+
+A minimal keepalived configuration for the active-passive pair:
+
+```text
+vrrp_script chk_nginx { script "/usr/bin/pgrep nginx"; interval 2; }
+vrrp_instance VI_1 {
+    state MASTER            # BACKUP on the second server
+    interface eth0
+    virtual_router_id 51
+    priority 101            # 100 on the second server
+    virtual_ipaddress { 203.0.113.10/24 }
+    track_script { chk_nginx }
+}
+```
+
+**What changes when you run several Nginx instances:**
+- **Caches are per instance.** With 4 instances, each has to fill its own cache and the hit ratio drops. Use consistent hashing in front, a dedicated cache tier, or a CDN.
+- **Rate limits are per instance.** `limit_req rate=100r/s` on 4 instances allows 400 r/s in total. Divide the limit, or use a shared limiter (NGINX Plus `zone_sync`, Redis-based limiters, or the CDN).
+- **TLS session ticket keys must be shared** (`ssl_session_ticket_key` files distributed and rotated), or resumption fails when a client lands on another instance.
+- **Configuration must be identical**: keep it in Git, test with `nginx -t`, deploy with automation, then `reload`.
+- **The client IP must survive the L4 hop**: use the PROXY protocol (`listen 443 ssl proxy_protocol;` with `set_real_ip_from`) or a pass-through load balancer that keeps source IPs.
+
+### Use 1: Reverse proxy and load balancing
+
+| Algorithm | Directive | Behavior |
+|---|---|---|
+| Round robin (weighted) | default, `weight=` | Takes turns; ignores load |
+| Least connections | `least_conn` | Fewest active connections; good for uneven request times |
+| IP hash | `ip_hash` | Same client IP → same server (simple stickiness) |
+| Generic / consistent hash | `hash $request_uri consistent` | Same key → same server; good for caches |
+| Random with two choices | `random two least_conn` | Power of two choices; good with many Nginx instances |
+| Least time (Plus) | `least_time header` | Lowest average response time |
+
+Open-source Nginx has **passive** health checks only (`max_fails`, `fail_timeout`): a server is marked down after real requests fail. **Active** health checks (`health_check`), slow start and cookie-based session persistence are NGINX Plus features (or OpenResty Lua, or a separate checker).
+
+Since 1.27.3 open-source Nginx can **re-resolve upstream hostnames** with `server backend.internal resolve;` and a `resolver` directive. Before that, Nginx resolved names only at startup or reload, which caused outages when cloud load balancer IPs changed (see incidents).
+
+### Use 2: TLS termination ("SSL offloading")
+
+Nginx decrypts TLS and talks to backends in plain HTTP inside the private network (or re-encrypts with `proxy_pass https://` and `proxy_ssl_verify on` when the internal network is not trusted, which zero-trust and compliance rules increasingly require).
+
+```nginx
+server {
+    listen 443 ssl;
+    listen 443 quic reuseport;                 # HTTP/3
+    http2 on;
+    add_header Alt-Svc 'h3=":443"; ma=86400';
+    ssl_certificate     /etc/nginx/tls/ecdsa.crt;   # ECDSA first...
+    ssl_certificate_key /etc/nginx/tls/ecdsa.key;
+    ssl_certificate     /etc/nginx/tls/rsa.crt;     # ...RSA for old clients
+    ssl_certificate_key /etc/nginx/tls/rsa.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:SSL:50m;
+    ssl_session_timeout 1d;
+    ssl_stapling on; ssl_stapling_verify on;
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+}
+server {                                      # redirect plain HTTP
+    listen 80;
+    return 301 https://$host$request_uri;
+}
+```
+
+<Callout type="warning">
+"SSL stripping" has two meanings. Engineers sometimes use it for TLS termination at a proxy, which is normal. In security, **SSL stripping** is an attack (Moxie Marlinspike, 2009) where a man in the middle keeps the victim on plain HTTP by rewriting `https://` links. The defense is **HSTS** (`Strict-Transport-Security`), as in the configuration above, and HSTS preload lists.
+</Callout>
+
+### Use 3: Caching
+
+Nginx can cache upstream responses on disk with keys in shared memory, so repeated requests never reach Tomcat. Even **microcaching** (1 to 5 seconds) on a busy, mostly-public endpoint turns thousands of identical requests per second into one backend request per second.
+
+```nginx
+proxy_cache_path /var/cache/nginx levels=1:2 keys_zone=app:100m
+                 max_size=10g inactive=60m use_temp_path=off;
+
+location /api/products/ {
+    proxy_pass http://tomcats;
+    proxy_cache app;
+    proxy_cache_key $scheme$host$request_uri;
+    proxy_cache_valid 200 301 10m;
+    proxy_cache_valid 404 1m;
+    proxy_cache_lock on;                         # one request fills a missing entry
+    proxy_cache_use_stale error timeout updating http_500 http_502 http_503;
+    proxy_cache_background_update on;            # serve stale while refreshing
+    add_header X-Cache $upstream_cache_status;   # HIT, MISS, STALE, UPDATING...
+}
+```
+
+- `keys_zone` of 1 MB holds about 8,000 keys; the bodies live in files under `/var/cache/nginx`, served from the page cache when hot.
+- `proxy_cache_lock` and `proxy_cache_use_stale updating` prevent the **thundering herd** when a popular entry expires.
+- Nginx respects `Cache-Control` and `Set-Cookie` from the backend by default: responses with `Set-Cookie` or `Cache-Control: private` are not cached. Never cache personalized pages under a shared key.
+- Purging is a Plus feature (`proxy_cache_purge`) or a third-party module; most teams use short TTLs or versioned URLs instead.
+
+### Use 4: Serving static content
+
+```nginx
+http {
+    sendfile           on;          # zero copy from page cache to socket
+    tcp_nopush         on;          # full packets with headers + data (TCP_CORK)
+    tcp_nodelay        on;          # no Nagle delay for the last small packet
+    open_file_cache          max=10000 inactive=60s;
+    open_file_cache_valid    30s;
+    open_file_cache_errors   on;
+    gzip on;
+    gzip_types text/css application/javascript application/json image/svg+xml;
+    gzip_static on;                 # serve prebuilt app.js.gz if it exists
+
+    server {
+        listen 443 ssl;
+        root /var/www/shop/public;  # URL /assets/app.js → /var/www/shop/public/assets/app.js
+
+        location /assets/ {         # file names contain a content hash
+            add_header Cache-Control "public, max-age=31536000, immutable";
+            access_log off;
+            try_files $uri =404;
+        }
+
+        location /downloads/ {
+            alias /data/files/;     # URL /downloads/a.zip → /data/files/a.zip
+            aio threads;            # large files: read in a thread pool
+            sendfile_max_chunk 2m;
+        }
+
+        location / {                # single-page app: unknown paths go to index.html
+            try_files $uri $uri/ /index.html;
+            add_header Cache-Control "no-cache";
+        }
+    }
+}
+```
+
+- **`root` appends the full URL path; `alias` replaces the location prefix.** Mixing them up is the most common static-file bug, and `location /downloads` (no trailing slash) with `alias /data/files/` is a path traversal vulnerability (see incidents).
+- **Cache headers matter more than server speed.** Fingerprinted assets (`app.3f9a.js`) can be cached for a year with `immutable`; HTML must be revalidated, or users get stale pages after a deploy.
+- In large systems, static files are served by a **CDN**, with Nginx (or object storage like S3) as the origin.
+
+### Use 5: Rate limiting and protection
+
+```nginx
+limit_req_zone  $binary_remote_addr zone=perip:10m rate=10r/s;   # 10 MB ≈ 160,000 IPs
+limit_conn_zone $binary_remote_addr zone=conns:10m;
+
+location /api/login {
+    limit_req zone=perip burst=20 nodelay;   # allow short bursts, then 429/503
+    limit_req_status 429;
+    limit_conn conns 20;
+    proxy_pass http://tomcats;
+}
+```
+
+Together with timeouts (`client_header_timeout`, `client_body_timeout`, `send_timeout`) and size limits, this protects backends from abusive clients and slow-client attacks. Large-scale DDoS protection still needs a CDN or cloud scrubbing service in front.
+
+### Use 6: Everything else
+
+| Use | How |
+|---|---|
+| **API gateway** | Routing by path and header, `auth_request` to an auth service, JWT validation (Plus) or Lua/njs |
+| **WebSockets, gRPC** | `Upgrade` headers; `grpc_pass` for gRPC over HTTP/2 |
+| **Layer 4 proxy** | `stream` module: TCP/UDP load balancing for databases, MQTT, DNS, with TLS termination and `ssl_preread` routing by SNI |
+| **Kubernetes ingress** | Ingress controllers generate `nginx.conf` from Ingress resources |
+| **Mail proxy** | IMAP, POP3 and SMTP proxying with an auth service |
+| **Forward proxy** | HTTP forward proxy support in 1.31 mainline (May 2026) |
+| **Scripting** | njs (JavaScript) in open source, Lua in OpenResty |
+
+### Industry-wide usage
+
+| Who | How they use Nginx |
+|---|---|
+| **Netflix** | Open Connect appliances (inside ISPs) deliver video with Nginx on FreeBSD, with kernel TLS and `sendfile` |
+| **Cloudflare** | Built its edge on Nginx and OpenResty; replaced the core proxy with its own Rust **Pingora** (2022), reporting 70% less CPU and 67% less memory |
+| **Dropbox** | Ran its edge on Nginx for years; migrated to **Envoy** in 2020 for observability and gRPC |
+| **WordPress.com / Automattic** | Nginx in front of PHP-FPM and as load balancer |
+| **Kubernetes** | The community **ingress-nginx** controller was used by about half of cloud native environments until its retirement in March 2026 |
+| **Most Linux web stacks** | LEMP (Linux, Nginx, MySQL, PHP), Nginx + Gunicorn/Uvicorn (Python), Nginx + Puma (Ruby), Nginx + Tomcat (Java) |
+
+<Callout type="production">
+What to monitor: active, reading, writing and waiting connections (`stub_status`), request rate and status codes, `$upstream_response_time` and `$request_time` in the access log (the difference is time spent on the client side), upstream errors in the error log ("upstream timed out", "no live upstreams", "prematurely closed"), cache hit ratio from `$upstream_cache_status`, TLS resumption rate, and the worker's CPU, file descriptors and memory. Export them with the Prometheus exporter or OpenTelemetry module.
+</Callout>
+
+## Flavors and vendors <Level of="intermediate" />
+
+| Flavor | Who | What it adds |
+|---|---|---|
+| **NGINX Open Source** | F5 (nginx.org, GitHub) | The free server; stable (even minor: 1.30) and mainline (odd: 1.31) branches |
+| **NGINX Plus** | F5, commercial | Active health checks, cookie session persistence, live API for upstream changes, JWT/OIDC, key-value store, `zone_sync` across instances, dashboard, support |
+| **F5 NGINX Ingress Controller / NGINX Gateway Fabric** | F5 | Kubernetes Ingress and Gateway API controllers (different from the retired community ingress-nginx) |
+| **OpenResty** | OpenResty Inc. and community | Nginx + LuaJIT: full programmability; the base of **Kong** and **Apache APISIX** gateways |
+| **Tengine** | Alibaba | Nginx fork with extra modules for Taobao-scale traffic |
+| **freenginx** | Maxim Dounin (since 2024) | Community fork focused on the original development style, free of corporate control |
+| **Angie** | Former Nginx developers (since 2022) | Drop-in fork with built-in active health checks, Prometheus metrics, ACME and dynamic upstreams |
+| **Distribution packages** | Debian, Ubuntu, RHEL | Often older stable versions with backported fixes (our tests used Ubuntu's 1.24) |
+
+## Real-world problems and incidents <Level of="expert" />
+
+<Incident title="IngressNightmare: remote code execution in ingress-nginx (CVE-2025-1974)" when="March 2025">
+Wiz researchers found that the admission webhook of the community Kubernetes ingress-nginx controller could be made to inject Nginx configuration and execute code, without authentication, from inside the cluster network, giving access to all Secrets in the cluster. Over 40% of cloud environments they scanned were vulnerable and over 6,500 clusters exposed the webhook to the internet. The project, maintained by a handful of volunteers, was retired in March 2026. Lesson: the component in front of everything is the most valuable target; keep control-plane endpoints private, and check who maintains your critical infrastructure.
+</Incident>
+
+<Incident title="Cloudbleed: memory leaking from an Nginx-based edge" when="February 2017">
+A bug in an HTML parser that Cloudflare ran inside its Nginx-based edge read past the end of a buffer and inserted fragments of other customers' requests (cookies, tokens, private messages) into responses, some of which were cached by search engines. The bug was in Cloudflare's code, not Nginx's, but it ran in the same process as everything else. Lesson: every module in the proxy shares one memory space; this risk is a key reason Cloudflare later moved to Rust-based Pingora.
+</Incident>
+
+<Incident title="The off-by-slash alias traversal" when="Black Hat 2018 and still common">
+`location /static { alias /var/www/static/; }` (no trailing slash on the location) lets a request for `/static../config.php` resolve to `/var/www/config.php`, outside the intended directory. Orange Tsai presented it in "Breaking Parser Logic" and found it on large sites. Lesson: always end both the `location` and the `alias` with a slash, prefer `root` where possible, and use tools like Gixy to lint configurations.
+</Incident>
+
+<Incident title="Stale upstream IPs after a cloud load balancer changes" when="recurring">
+A team proxies to `proxy_pass https://internal-api.elb.amazonaws.com;`. Nginx resolved that name once at startup. Weeks later AWS replaces the load balancer's IP addresses, and Nginx keeps sending traffic to old IPs, causing timeouts until someone reloads it. Lesson: use `resolver` with a variable in `proxy_pass`, or the `resolve` parameter on upstream servers (open source since 1.27.3), and reload on a schedule if neither is possible.
+</Incident>
+
+<Incident title="Random 502s behind Nginx (upstream keep-alive race)" when="recurring">
+A Spring Boot service behind Nginx shows a small, steady rate of `502 Bad Gateway` on `POST` requests that never appear in the application logs. Cause: Tomcat closed idle pooled connections at the same time Nginx reused them, and non-idempotent requests are not retried. Lesson: make the proxy's upstream idle timeout shorter than the backend's (see In Java), and alert on "upstream prematurely closed connection".
+</Incident>
+
+<Incident title="Chunked encoding stack overflow (CVE-2013-2028)" when="May 2013">
+A bug in parsing chunked request bodies in Nginx 1.3.9 to 1.4.0 allowed a stack buffer overflow and, on some systems, remote code execution with a single crafted request. Lesson: even small, well-reviewed C servers have memory-safety bugs; keep the internet-facing proxy patched first. HTTP/3 and other new code paths were the source of most Nginx security fixes in 2025 and 2026.
+</Incident>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Handles tens of thousands of connections per core with flat, tiny memory per connection',
+    'One tool for reverse proxy, load balancing, TLS, static files, caching and rate limiting',
+    'Mature, stable, extremely well documented and known by every operations team',
+    'Zero-downtime reloads and binary upgrades',
+    'Small footprint: a few MB of memory and milliseconds to start',
+    'HTTP/2, HTTP/3, kTLS, ACME and Encrypted ClientHello in the open-source version',
+  ]}
+  cons={[
+    'Configuration is static: changes need a reload, which is awkward with fast-changing service discovery',
+    'Active health checks, live upstream API, session persistence and cross-instance state are paid NGINX Plus features',
+    'Limited built-in observability compared to Envoy (no rich per-route metrics or tracing out of the box)',
+    'Anything blocking inside a worker stalls all of its connections',
+    'Written in C: memory-safety bugs remain possible, as HTTP/3 fixes in 2025–2026 show',
+    'Uncertainty from the F5 ownership, the freenginx and Angie forks, and the retirement of ingress-nginx',
+  ]}
+/>
+
+## Alternatives and comparisons
+
+| Server | Language / model | Strengths | Choose it when |
+|---|---|---|---|
+| **Nginx** | C, event loop per worker | Web server + proxy + cache in one, everywhere | General-purpose edge and web serving |
+| **HAProxy** | C, event loop, multithreaded | Best-in-class load balancing, detailed stats, runtime API, active checks in open source | Pure load balancing at L4 and L7 |
+| **Envoy** | C++, event loop per thread | Dynamic configuration via xDS APIs, rich observability, gRPC, service mesh | Kubernetes Gateway API, service mesh, dynamic fleets |
+| **Caddy** | Go, goroutines | Automatic HTTPS by default, simple config | Small and medium sites, developer simplicity |
+| **Traefik** | Go | Auto-discovers Docker and Kubernetes services | Container platforms with frequently changing routes |
+| **Apache httpd** | C, event MPM | `.htaccess`, huge module ecosystem | Legacy apps, shared hosting |
+| **Pingora / River** | Rust | Memory safety, multithreaded connection reuse | Building your own proxy (Pingora is a framework) |
+| **Cloud load balancers and CDNs** | Managed | No servers to run, global edge, DDoS protection | Most cloud workloads at the edge, often with Nginx behind them |
+
+## Market today and the future
+
+- **Share:** W3Techs (9 December 2026) sees **Nginx on 29.6%** of websites, behind **Cloudflare Server (35.4%)** and ahead of **Apache (20.2%)**, LiteSpeed (12.9%) and Node.js (7.9%). Many sites counted as Cloudflare still run Nginx as their origin server behind it.
+- **Releases are active:** 1.30 stable and 1.31 mainline added Encrypted ClientHello, Multipath TCP, native ACME certificates, dynamic upstream DNS, a forward proxy and HTTP/3 hardening.
+- **Kubernetes is moving to the Gateway API.** With community ingress-nginx retired in March 2026, clusters are migrating to Gateway API implementations (Envoy Gateway, Istio, Cilium, NGINX Gateway Fabric, Traefik and others). Nginx stays common in Kubernetes, but no longer as the automatic default.
+- **Memory-safe proxies are rising.** Cloudflare's Pingora and the River project show the direction for new proxies at the largest scale; Nginx's response is hardening and fuzzing rather than a rewrite.
+- **Forks and governance:** freenginx and Angie offer alternatives to F5's stewardship. For most users the main F5 branch remains the safe choice, but the forks keep pressure on openness.
+- **The role is stable:** an event-driven reverse proxy in front of application servers is still the default architecture. Whether that proxy is Nginx, Envoy, HAProxy or a cloud service, the concepts in this topic (event loops, buffering, keep-alive, TLS termination, caching) carry over directly.
+
+## References
+
+- [nginx.org news and releases](https://nginx.org/news.html) and [Changes in 1.27.3: upstream `resolve`](https://mailman.nginx.org/pipermail/nginx-announce/2024/WSOA5BERDSWSFOBY6H5VO7SICBG6R5B5.html)
+- [Inside NGINX: How We Designed for Performance & Scale (NGINX blog)](https://www.nginx.com/blog/inside-nginx-how-we-designed-for-performance-scale/)
+- [Nginx core module](https://nginx.org/en/docs/ngx_core_module.html), [upstream module](https://nginx.org/en/docs/http/ngx_http_upstream_module.html), [proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html), [SSL module](https://nginx.org/en/docs/http/ngx_http_ssl_module.html)
+- [Dan Kegel: The C10K problem](http://www.kegel.com/c10k.html)
+- [F5 acquires NGINX (2019 press release)](https://www.f5.com/company/news/press-releases/f5-acquires-nginx-to-bridge-netops-devops)
+- [freenginx announcement (2024)](https://freenginx.org/pipermail/nginx-devel/2024-February/000002.html) and [The Register on the fork](https://www.theregister.com/2024/02/16/freenginx_fork/)
+- [Native ACME for NGINX (Let's Encrypt, 2025)](https://letsencrypt.org/2025/09/11/native-acme-for-nginx/)
+- [Ingress NGINX retirement (Kubernetes blog, Nov 2025)](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/) and [Steering and Security Response Committee statement (Jan 2026)](https://www.kubernetes.io/blog/2026/01/29/ingress-nginx-statement/)
+- [IngressNightmare, CVE-2025-1974 (Wiz)](https://wiz.io/blog/ingress-nginx-kubernetes-vulnerabilities)
+- [Cloudflare: How we built Pingora (2022)](https://blog.cloudflare.com/how-we-built-pingora-the-proxy-that-connects-cloudflare-to-the-internet/) and [Incident report on the memory leak (Cloudbleed, 2017)](https://blog.cloudflare.com/incident-report-on-memory-leak-caused-by-cloudflare-parser-bug/)
+- [Dropbox: How we migrated Dropbox from Nginx to Envoy (2020)](https://dropbox.tech/infrastructure/how-we-migrated-dropbox-from-nginx-to-envoy)
+- [Orange Tsai: Breaking Parser Logic (Black Hat USA 2018)](https://i.blackhat.com/us-18/Wed-August-8/us-18-Orange-Tsai-Breaking-Parser-Logic-Take-Your-Path-Normalization-Off-And-Pop-0days-Out-2.pdf)
+- [W3Techs: usage statistics of web servers](https://w3techs.com/technologies/overview/web_server)
+- [Experiment code and raw results for this topic](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/nginx-benchmarks)
