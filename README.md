@@ -28,13 +28,19 @@ npm run build      # static site in ./out
 | `content/topics/<id>.mdx` | One file per topic. Only topics with a file get a page. |
 | `content/topics/_template.mdx` | The section template every topic follows. |
 | `components/StepDiagram.tsx` | Interactive step-through sequence diagram with depth levels. |
+| `components/Sidebar.tsx`, `TopBar.tsx`, `Search.tsx` | App shell: topic sidebar with progress, ⌘K search, dark mode. |
+| `components/TopicLayout.tsx` | Topic banner, Tech / Internals / Experience progress cards, outline, mark as complete. |
 | `components/Blocks.tsx` | `Callout`, `Level`, `Incident`, `ProsCons` blocks for MDX. |
 | `app/` | Next.js pages (home + topic page). |
 | `.github/workflows/deploy.yml` | Builds and deploys to GitHub Pages on every push to `main`. |
 
 ## Adding a topic
 
-1. Add the topic to `content/catalog.yaml` with `status: drafting`.
+1. Add the topic to `content/catalog.yaml` with `status: drafting`, `minutes` and `updated`.
 2. Copy `content/topics/_template.mdx` to `content/topics/<id>.mdx` and fill in every section.
 3. Use `<StepDiagram>` for the core flow, `<Incident>` for real outages, `<ProsCons>` for trade-offs.
 4. Set `status: published` when it is reviewed.
+
+## Reader progress
+
+Completed topics and the theme choice are stored in the reader's browser (localStorage). No accounts or backend.

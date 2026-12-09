@@ -3,9 +3,13 @@
 # under the right category.
 #   status: planned | drafting | published
 #   wave:   1 = initial set being written now, 2 = backlog
+#   color:  category accent color used across the UI
+#   minutes / updated: shown on the topic banner once written
 
 categories:
   - id: networking-fundamentals
+    color: "#3a7bf2"
+    short: Networking
     name: Networking Fundamentals
     description: How bytes move between machines, layer by layer.
     topics:
@@ -26,6 +30,8 @@ categories:
         wave: 2
 
   - id: security
+    color: "#e5484d"
+    short: Security
     name: Security
     description: Encryption, identity and trust on the wire.
     topics:
@@ -34,8 +40,12 @@ categories:
         summary: SSL vs TLS, versions, the handshake, certificates, and where TLS lives (OS, libraries, app servers).
         status: drafting
         wave: 1
+        minutes: 35
+        updated: 2026-12-09
 
   - id: traffic-servers
+    color: "#2fa86b"
+    short: Servers & LBs
     name: Web Servers, App Servers & Load Balancers
     description: Software that accepts connections, routes traffic and runs your code.
     topics:
@@ -56,6 +66,8 @@ categories:
         wave: 1
 
   - id: caching-data
+    color: "#8e4ec6"
+    short: Caching & Data
     name: Caching & Data Stores
     description: Where data lives and how it is served fast.
     topics:
@@ -66,6 +78,8 @@ categories:
         wave: 2
 
   - id: messaging-streaming
+    color: "#e8930c"
+    short: Messaging
     name: Messaging & Streaming
     description: Moving events between services reliably.
     topics:
@@ -76,6 +90,8 @@ categories:
         wave: 2
 
   - id: cloud-infrastructure
+    color: "#12a5b8"
+    short: Cloud
     name: Cloud Infrastructure
     description: The building blocks cloud providers rent you.
     topics:
