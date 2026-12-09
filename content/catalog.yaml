@@ -40,7 +40,7 @@ categories:
         summary: SSL vs TLS, versions, the handshake, certificates, and where TLS lives (OS, libraries, app servers).
         status: drafting
         wave: 1
-        minutes: 45
+        minutes: 55
         updated: 2026-12-09
 
   - id: traffic-servers

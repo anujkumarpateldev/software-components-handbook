@@ -259,6 +259,141 @@ Containers get OOM-killed while heap usage is normal. Common TLS-related causes:
 No kTLS or sendfile zero-copy for HTTPS. No TLS 1.3 0-RTT early data in JSSE. Extra memory copies between heap and direct buffers. More GC work per record than a native stack. Slower cold handshakes until the JIT warms up. A separate trust store that drifts from the OS. All of these can be reduced with an OpenSSL/BoringSSL engine or by terminating TLS in a proxy in front of the JVM.
 </Callout>
 
+## Advanced deep dives <Level of="expert" />
+
+<DeepDive title="Why full handshakes are expensive, and how session resumption avoids them" question="If TLS 1.3 is so fast, why do large sites work so hard to avoid full handshakes?">
+
+Every brand-new TLS connection needs **asymmetric (public-key) cryptography**: an ECDHE key exchange to agree on a secret, and a signature (RSA or ECDSA) to prove the server owns its certificate. After that, everything is protected with **symmetric** encryption (AES-GCM or ChaCha20-Poly1305), which is extremely cheap, especially with AES-NI.
+
+How big is the difference? These are real measurements from `openssl speed` on one core of a 2.1 GHz Intel Xeon (OpenSSL 3.0). Server-side CPU per operation, in microseconds:
+
+<CostBars unit="µs" rows={[
+  { label: 'Full handshake, RSA-2048 cert', value: 405, tone: 'bad', note: 'X25519 + RSA sign' },
+  { label: 'Full handshake, ECDSA P-256 cert', value: 95, tone: 'warn', note: 'X25519 + ECDSA sign' },
+  { label: 'Resumption with ECDHE (psk_dhe_ke)', value: 72, tone: 'warn', note: 'no signature' },
+  { label: 'Resumption, PSK only (psk_ke)', value: 2, tone: 'good', note: 'approx., ticket decrypt + HKDF' },
+  { label: 'Encrypt one 16 KB record', value: 1.1, tone: 'good', note: 'AES-128-GCM' },
+]} />
+
+A single full handshake with an RSA-2048 certificate costs about as much server CPU as **encrypting 6 MB of data** with AES-GCM. A server that terminates 10,000 new connections per second spends about 4 CPU cores on RSA handshakes alone, but well under one core with ECDSA certificates and resumption. That is why CDNs prefer ECDSA certificates and push resumption rates as high as possible.
+
+For the **client**, the bigger cost is time, not CPU. Every new connection pays the handshake round trip, which is 100 ms or more on a mobile network. This happens again every time the app reconnects, for example after the phone switches from Wi-Fi to 5G: the IP address changes, the TCP connection breaks, and a new TLS connection is needed.
+
+To avoid paying the full cost again, TLS 1.3 uses **session resumption** with a **pre-shared key (PSK)**. Compare the two flows:
+
+<DiagramTabs tabs={[
+  {
+    label: '(a) Full handshake',
+    content: (
+      <StepDiagram
+        title="(a) First connection: full TLS 1.3 handshake"
+        actors={['Client', 'Server']}
+        steps={[
+          {
+            from: 'Client', to: 'Server', label: 'ClientHello + key_share',
+            levels: {
+              overview: <p>The client proposes algorithms and sends its ephemeral public key.</p>,
+              protocol: <p>The client generates a fresh X25519 (or hybrid X25519MLKEM768) key pair for this connection only.</p>,
+              os: <p><b>Client CPU:</b> one key generation, about 36 µs.</p>,
+            },
+          },
+          {
+            from: 'Server', to: 'Client', label: 'ServerHello + key_share, {Cert, CertVerify, Finished}',
+            note: 'the expensive step',
+            levels: {
+              overview: <p>The server completes the key exchange and proves its identity with a signature. This is where most of the CPU goes.</p>,
+              protocol: <p>The server generates its own ephemeral key, computes the ECDHE shared secret, sends its certificate chain, and signs the handshake transcript in CertificateVerify.</p>,
+              os: <p><b>Server CPU:</b> ECDHE (about 72 µs for keygen and derive) plus one signature: about 333 µs with RSA-2048 or 23 µs with ECDSA P-256.</p>,
+              hardware: <p>AES-NI does not help here. RSA and elliptic-curve math run on the general integer units with big-number arithmetic. Only bulk encryption gets dedicated instructions.</p>,
+            },
+          },
+          {
+            from: 'Client', to: 'Server', label: '{Finished} + [Application Data]',
+            note: '1 round trip before data',
+            levels: {
+              overview: <p>The client verifies the certificate chain and the signature, then sends its first request.</p>,
+              os: <p><b>Client CPU:</b> ECDHE derive plus several signature verifications (the chain, CertificateVerify, and Certificate Transparency SCTs).</p>,
+            },
+          },
+          {
+            from: 'Server', to: 'Client', label: 'NewSessionTicket (tk)',
+            note: 'sent after the handshake, encrypted',
+            levels: {
+              overview: <p>The server hands the client a "come back later" ticket so the next connection can skip the expensive part.</p>,
+              protocol: <p>Both sides derive a <b>resumption secret</b> from this session. The server wraps that secret, plus metadata such as the cipher suite and an expiry, in a ticket encrypted with its own <b>ticket key</b>, which only the server knows. The client stores the ticket with the secret. TLS 1.3 limits ticket lifetime to 7 days.</p>,
+              os: <p>Encrypting the ticket is a cheap symmetric operation, about 1 µs. With stateless tickets the server keeps no per-client memory at all.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '(b) Resumption with ticket',
+    content: (
+      <StepDiagram
+        title="(b) Later connection: PSK resumption (optionally with 0-RTT)"
+        actors={['Client', 'Server']}
+        steps={[
+          {
+            from: 'Client', to: 'Server', label: 'ClientHello + key_share + pre_shared_key (PSKId = tk)',
+            levels: {
+              overview: <p>The client reconnects and presents the ticket it got last time.</p>,
+              protocol: <p>The ticket goes in the <code>pre_shared_key</code> extension, together with a <b>binder</b>: an HMAC over the ClientHello, keyed with the resumption secret, which proves the client really holds the secret and is not just replaying a stolen ticket. <code>psk_key_exchange_modes</code> says whether the client wants a fresh ECDHE as well (<code>psk_dhe_ke</code>, what browsers use) or PSK only (<code>psk_ke</code>).</p>,
+            },
+          },
+          {
+            from: 'Client', to: 'Server', label: '[0-RTT Application Data] (optional)',
+            note: 'early data, replayable',
+            levels: {
+              overview: <p>If the server allowed it last time, the client can send its first request immediately, before the handshake finishes. Zero round trips of waiting.</p>,
+              protocol: <p>Early data is encrypted with a key derived only from the PSK. It has no forward secrecy and can be <b>replayed</b> by an attacker who captures it, so servers should accept it only for idempotent requests such as GET.</p>,
+            },
+          },
+          {
+            from: 'Server', to: 'Client', label: 'ServerHello + pre_shared_key, {Finished}',
+            note: 'no Certificate, no CertificateVerify',
+            levels: {
+              overview: <p>The server decrypts the ticket, recovers the secret, and accepts the session without any certificate or signature.</p>,
+              protocol: <p>The server decrypts <code>tk</code> with its ticket key, checks the expiry and the binder, and selects the PSK. With <code>psk_dhe_ke</code> it still does a fresh ECDHE and mixes it in, so the new connection keeps forward secrecy. With <code>psk_ke</code> it skips asymmetric crypto entirely.</p>,
+              os: <p><b>Server CPU:</b> about 72 µs with ECDHE (no signature), or only a few µs with PSK only, compared to 95 to 405 µs for a full handshake.</p>,
+            },
+          },
+          {
+            from: 'Client', to: 'Server', label: '{Finished} + [Application Data]',
+            levels: {
+              overview: <p>The connection is ready. Without 0-RTT, data flows after 1 round trip, the same as a full handshake but with much less CPU. With 0-RTT, the first request already went out in step 2.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+]} />
+
+**What resumption does and does not save.** A common simplification says resumption "skips asymmetric crypto entirely". That is only true in `psk_ke` mode. Browsers and most libraries use `psk_dhe_ke`, which still does an ECDHE key exchange for forward secrecy. What resumption always skips is the expensive part: sending and verifying the certificate chain and the signature.
+
+| | Full handshake | Resumption (psk_dhe_ke) | Resumption (psk_ke) | Resumption + 0-RTT |
+|---|---|---|---|---|
+| Round trips before first request | 1 | 1 | 1 | **0** |
+| Certificate + signature | Yes | No | No | No |
+| ECDHE key exchange | Yes | Yes | **No** | Depends on mode |
+| Forward secrecy | Yes | Yes | No | Not for early data |
+| Replay risk | No | No | No | **Yes, for early data** |
+
+**TLS 1.2 comparison.** TLS 1.2 had two resumption mechanisms: **session IDs** (the server keeps a cache of sessions, which is hard to share across a fleet) and **session tickets** (RFC 5077). Both still needed 1 round trip, and 0-RTT did not exist.
+
+**In production.**
+- All servers behind a load balancer must share the same ticket keys, or a client that lands on a different server falls back to a full handshake. Nginx: `ssl_session_ticket_key` with keys distributed to every node.
+- Rotate ticket keys often (hours, not months). A stolen, long-lived ticket key lets an attacker decrypt every recorded session that was resumed with it.
+- Watch your **resumption rate**: the share of handshakes that are resumed. A sudden drop usually means ticket keys are out of sync after a deploy.
+- 0-RTT is a trade-off. Cloudflare and many CDNs enable it only for safe methods, and Nginx exposes `$ssl_early_data` so the backend can reject or delay replay-sensitive requests.
+- For mobile apps that switch networks often, **QUIC (HTTP/3)** goes further: connection migration keeps the same connection alive when the IP changes, so no new handshake is needed at all.
+
+**In Java.** JSSE supports TLS 1.3 PSK resumption and, since JDK 13, stateless session tickets. It does **not** support 0-RTT early data. On the server, `SSLSessionContext` controls the cache size (default 20,480) and timeout (default 24 hours). With JSSE, a full handshake also costs JIT warm-up and object allocation, so high resumption rates matter even more on the JVM.
+
+</DeepDive>
+
 ## In production <Level of="intermediate" />
 
 **Where to terminate TLS.** Three common topologies:
@@ -379,6 +514,7 @@ Serving the leaf certificate without the intermediate chain (works in desktop br
 
 - [RFC 8446: TLS 1.3](https://www.rfc-editor.org/rfc/rfc8446)
 - [RFC 8996: Deprecating TLS 1.0 and 1.1](https://www.rfc-editor.org/rfc/rfc8996)
+- [RFC 8446 section 2.2: Resumption and PSK](https://www.rfc-editor.org/rfc/rfc8446#section-2.2) and [section 8: 0-RTT and anti-replay](https://www.rfc-editor.org/rfc/rfc8446#section-8)
 - [The Illustrated TLS 1.3 Connection](https://tls13.xargs.org/): every byte explained
 - [Mozilla SSL Configuration Generator](https://ssl-config.mozilla.org/)
 - [Cloudflare Radar: post-quantum adoption](https://radar.cloudflare.com/post-quantum)

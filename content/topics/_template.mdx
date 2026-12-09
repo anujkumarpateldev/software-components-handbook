@@ -10,7 +10,7 @@ export const tagline = 'One-sentence definition a beginner can repeat. Shown in 
 
 {/* The page title, reading time and category come from catalog.yaml.
     Sections are grouped into pillars by their headings:
-    Tech = everything before "How it works"; Internals = "How it works", "Internals" and "In Java";
+    Tech = everything before "How it works"; Internals = "How it works", "Internals", "In Java" and "Advanced deep dives";
     Experience = "In production" and everything after. Keep these heading names. */}
 
 ## TL;DR <Level of="beginner" />
@@ -46,6 +46,13 @@ implements or talks to this component, so Java engineers understand the limits:
 - JDK version history: which version added or removed what.
 - Key JVM flags and system properties, and how to debug.
 - Limitations compared to native implementations, and the workarounds.
+
+## Advanced deep dives <Level of="expert" />
+
+One or more `<DeepDive title="..." question="...">` blocks. Each answers one
+"why" question an experienced engineer would ask, e.g. "Why are full TLS
+handshakes expensive?". Use `<DiagramTabs>` to compare two flows side by side,
+`<CostBars>` for real numbers, and end with what it means in production and in Java.
 
 ## In production <Level of="intermediate" />
 

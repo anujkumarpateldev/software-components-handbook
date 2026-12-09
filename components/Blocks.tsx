@@ -44,3 +44,33 @@ export function ProsCons({ pros, cons }: { pros: string[]; cons: string[] }) {
     </div>
   );
 }
+
+/** An advanced, self-contained deep dive inside a topic. */
+export function DeepDive({ title, question, children }: { title: string; question?: string; children: ReactNode }) {
+  return (
+    <section className="deepdive">
+      <div className="dd-eyebrow">Deep dive</div>
+      <h3 className="dd-title">{title}</h3>
+      {question && <p className="dd-question">{question}</p>}
+      <div className="dd-body">{children}</div>
+    </section>
+  );
+}
+
+/** Relative cost bars, e.g. CPU time per operation. Values share one scale. */
+export function CostBars({ unit, rows }: { unit: string; rows: { label: string; value: number; note?: string; tone?: 'bad' | 'warn' | 'good' }[] }) {
+  const max = Math.max(...rows.map((r) => r.value));
+  return (
+    <div className="costbars">
+      {rows.map((r) => (
+        <div key={r.label} className="cb-row">
+          <span className="cb-label">{r.label}</span>
+          <span className="cb-track">
+            <i className={`cb-fill ${r.tone ?? 'warn'}`} style={{ width: `${Math.max(1.5, (100 * r.value) / max)}%` }} />
+          </span>
+          <span className="cb-val">{r.value.toLocaleString('en-US')} {unit}{r.note && <small> · {r.note}</small>}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
