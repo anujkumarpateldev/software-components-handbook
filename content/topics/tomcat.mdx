@@ -1,0 +1,439 @@
+export const tagline = 'Apache Tomcat is the most widely used Java web server: it accepts TCP connections, speaks HTTP, and runs your servlets and Spring Boot controllers. Understanding its connector threads is the key to understanding most Java web performance problems.';
+
+## TL;DR <Level of="beginner" />
+
+- Tomcat has two halves: **Coyote**, the connector that handles sockets and HTTP, and **Catalina**, the servlet container that runs your code. Spring Boot embeds Tomcat by default.
+- The **NIO connector** uses three kinds of threads: one **Acceptor** (accepts connections), one **Poller** (watches thousands of idle sockets with a selector), and a pool of **worker threads** (200 by default) that run requests.
+- An idle keep-alive connection costs no thread, but **a request in progress holds a worker thread from start to finish**, including while waiting for a slow client, a database or another service.
+- TLS is done in Java by **JSSE** by default, inside the worker threads, and the handshake is non-blocking: the thread is released while waiting for the client.
+- Tomcat's classic limits (thread-per-request, slow clients, TLS cost, no HTTP/3) are solved by **virtual threads**, **async servlets**, **OpenSSL**, and above all by putting **Nginx or a load balancer in front**.
+
+## Why it exists <Level of="beginner" />
+
+In 1997 Sun Microsystems defined the **Servlet API**: a standard way for Java code to handle HTTP requests. Tomcat started as Sun's reference implementation, was donated to the Apache Software Foundation in 1999, and became the default way to run Java web applications. Its rivals came and went (Resin, Jetty, JBoss Web, GlassFish), but Tomcat stayed the most common, especially once **Spring Boot** (2014) embedded it so that a web app became a single runnable JAR.
+
+| Tomcat | Servlet spec | Java | Namespace | Status (Dec 2026) |
+|---|---|---|---|---|
+| 9.0 | 4.0 | 8+ | `javax.*` | Supported until **31 March 2027** (latest 9.0.124) |
+| 10.1 | 6.0 (Jakarta EE 10) | 11+ | `jakarta.*` | Supported (latest 10.1.62) |
+| 11.0 | 6.1 (Jakarta EE 11) | 17+ | `jakarta.*` | Current (latest 11.0.29) |
+
+Tomcat 10.0 moved from `javax.servlet` to `jakarta.servlet` after Java EE moved to the Eclipse Foundation, which is why upgrading from Tomcat 9 (or Spring Boot 2) to 10+ (Spring Boot 3) requires changing imports.
+
+## Mental model and architecture <Level of="beginner" />
+
+Think of Tomcat as a restaurant:
+
+- The **Acceptor** is the door person who lets guests in and seats them.
+- The **Poller** is a host who watches all tables and notices when a guest is ready to order.
+- **Worker threads** are waiters. A waiter takes an order, brings it to the kitchen, waits, and serves the meal. While a waiter is busy with one table, they cannot serve another.
+- **Catalina** is the kitchen: your servlets and filters.
+
+The configuration in `server.xml` mirrors this structure:
+
+```xml
+<Server port="8005">
+  <Service name="Catalina">
+    <!-- Coyote: sockets and HTTP -->
+    <Connector port="8080" protocol="org.apache.coyote.http11.Http11NioProtocol"
+               maxThreads="200" maxConnections="8192" acceptCount="100"
+               connectionTimeout="20000" />
+    <!-- Catalina: the container hierarchy -->
+    <Engine name="Catalina" defaultHost="localhost">
+      <Host name="localhost" appBase="webapps">
+        <!-- each web app is a Context; each servlet is a Wrapper -->
+      </Host>
+    </Engine>
+  </Service>
+</Server>
+```
+
+| Component | Role |
+|---|---|
+| **Server** | The whole Tomcat instance (one JVM) |
+| **Service** | Groups one or more Connectors with one Engine |
+| **Connector** (Coyote) | Listens on a port, handles TCP, TLS and HTTP/1.1, HTTP/2 or AJP |
+| **Engine** | Receives all requests from the Service's connectors |
+| **Host** | A virtual host (`shop.example.com`) |
+| **Context** | One web application (one WAR, or your Spring Boot app) |
+| **Wrapper** | One servlet, such as Spring's `DispatcherServlet` |
+| **Valve** | An interceptor at any level: access logs, authentication, `RemoteIpValve` |
+
+## How it works, step by step <Level of="intermediate" />
+
+Three views of the same request: how the **NIO connector** moves a connection between threads, how the **TLS handshake** fits into that, and how the request travels **through the container** to your code.
+
+<DiagramTabs tabs={[
+  {
+    label: '1. NIO connector flow',
+    content: (
+      <StepDiagram
+        title="Inside the NIO connector: Acceptor → Poller → worker"
+        actors={['Client', 'Acceptor', 'Poller', 'Worker thread']}
+        levelLabels={{ os: 'JVM / OS' }}
+        steps={[
+          {
+            from: 'Client', to: 'Acceptor', label: 'TCP connect',
+            note: 'kernel completes the handshake',
+            levels: {
+              overview: <p>The client connects to port 8080. The operating system completes the TCP handshake and puts the connection in the listen queue.</p>,
+              protocol: <p>The listen queue (backlog) size is <code>acceptCount</code> (100 by default). If Tomcat cannot accept fast enough and the queue is full, new connections are refused or time out.</p>,
+              os: <p>The <b>Acceptor</b> thread loops on a blocking <code>ServerSocketChannel.accept()</code>. Before each accept it takes a permit from a <code>LimitLatch</code> of size <code>maxConnections</code> (8,192 for NIO). At the limit, the Acceptor stops accepting and connections pile up in the kernel backlog.</p>,
+            },
+          },
+          {
+            from: 'Acceptor', to: 'Poller', label: 'register socket (non-blocking)',
+            levels: {
+              overview: <p>The Acceptor hands the new connection to the Poller and goes back to the door immediately.</p>,
+              os: <p>The Acceptor sets the socket to non-blocking, wraps it in a <code>NioChannel</code> (or <code>SecureNioChannel</code> for TLS) and a <code>NioSocketWrapper</code>, and adds a registration event to the Poller's queue, waking its selector.</p>,
+            },
+          },
+          {
+            from: 'Poller', to: 'Worker thread', label: 'socket readable → dispatch',
+            levels: {
+              overview: <p>The Poller watches all connections at once. When data arrives on one, it hands that connection to a worker thread.</p>,
+              protocol: <p>Idle keep-alive connections wait here, holding no worker thread. They are closed after <code>keepAliveTimeout</code> (defaults to <code>connectionTimeout</code>; the stock <code>server.xml</code> sets 20 seconds).</p>,
+              os: <p>The single Poller thread runs a <code>java.nio.channels.Selector</code>, which on Linux is <b>epoll</b>. When <code>select()</code> reports a readable socket, the Poller wraps it in a <code>SocketProcessor</code> and submits it to the executor (<code>maxThreads</code> 200, <code>minSpareThreads</code> 10).</p>,
+            },
+          },
+          {
+            from: 'Worker thread', to: 'Client', label: 'parse, run servlet, write response',
+            note: 'thread is busy for the whole request',
+            levels: {
+              overview: <p>The worker parses the HTTP request, runs your code, and writes the response. It is busy for this whole time.</p>,
+              protocol: <p><code>Http11Processor</code> parses the request line and headers into a reused buffer of <code>maxHttpHeaderSize</code> (8 KB). If the headers are incomplete, it returns the socket to the Poller instead of waiting.</p>,
+              os: <p>If your servlet reads the body and the bytes have not arrived, the worker registers read interest with the Poller and <b>parks</b> until data comes or the timeout fires. Blocking servlet I/O is emulated on top of non-blocking sockets, but it still holds the thread.</p>,
+            },
+          },
+          {
+            from: 'Worker thread', to: 'Poller', label: 'keep-alive: back to the Poller',
+            levels: {
+              overview: <p>After the response, the connection stays open for the next request and returns to the Poller. The worker thread goes back to the pool.</p>,
+              protocol: <p>After <code>maxKeepAliveRequests</code> (100) requests on one connection, Tomcat closes it, which also helps rebalance connections behind a load balancer.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '2. TLS handshake in Tomcat',
+    content: (
+      <StepDiagram
+        title="TLS on the NIO connector: a non-blocking handshake"
+        actors={['Client', 'Poller', 'Worker thread', 'JSSE SSLEngine']}
+        levelLabels={{ os: 'JVM / OS' }}
+        steps={[
+          {
+            from: 'Client', to: 'Poller', label: 'ClientHello arrives',
+            levels: {
+              overview: <p>After the TCP connection is accepted, the first bytes the client sends are the TLS ClientHello. The Poller sees the socket become readable.</p>,
+              os: <p>For an HTTPS connector, the Acceptor wrapped the socket in a <code>SecureNioChannel</code>, which owns a JSSE <code>SSLEngine</code> and network buffers (about 16.7 KB each for input and output).</p>,
+            },
+          },
+          {
+            from: 'Poller', to: 'Worker thread', label: 'dispatch SocketProcessor',
+            levels: {
+              overview: <p>The Poller hands the connection to a worker, the same as for plain HTTP.</p>,
+              os: <p><code>SocketProcessor</code> sees the handshake is not complete and calls <code>SecureNioChannel.handshake()</code> before any HTTP processing.</p>,
+            },
+          },
+          {
+            from: 'Worker thread', to: 'JSSE SSLEngine', label: 'unwrap ClientHello, run tasks, wrap reply',
+            note: 'CPU-heavy: key exchange + signature',
+            levels: {
+              overview: <p>The worker drives the handshake: it feeds the ClientHello to the SSL engine and gets back the server's reply.</p>,
+              protocol: <p>The engine reports <code>NEED_UNWRAP</code>, <code>NEED_TASK</code> or <code>NEED_WRAP</code>. Tomcat loops: unwrap incoming bytes, run "delegated tasks", wrap outgoing bytes, flush to the socket.</p>,
+              os: <p>Delegated tasks are the expensive part: ECDHE key generation and the certificate signature, done in Java by JSSE (or by OpenSSL if you configured it). Tomcat runs them <b>on the same worker thread</b>, so handshakes compete with requests for the 200 threads.</p>,
+            },
+          },
+          {
+            from: 'Worker thread', to: 'Poller', label: 'NEED_UNWRAP, no data → release thread',
+            levels: {
+              overview: <p>The server's reply has been sent and Tomcat now waits for the client. It does not hold the thread while waiting: the connection goes back to the Poller.</p>,
+              os: <p><code>handshake()</code> returns <code>SelectionKey.OP_READ</code>, the worker re-registers read interest and returns to the pool. When the client's Finished message arrives, a worker picks up the handshake again.</p>,
+            },
+          },
+          {
+            from: 'Client', to: 'Worker thread', label: 'Finished + first HTTP request',
+            levels: {
+              overview: <p>The handshake completes and the first encrypted request is processed like any other request, with decryption on every read and encryption on every write.</p>,
+              os: <p>From now on, every read calls <code>SSLEngine.unwrap()</code> and every write <code>wrap()</code>, on the worker thread. Static files can no longer use <code>sendfile()</code>, because the bytes must be encrypted in the JVM.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '3. Request lifecycle',
+    content: (
+      <StepDiagram
+        title="One request through Coyote and Catalina"
+        actors={['Http11Processor', 'CoyoteAdapter', 'Valve pipeline', 'Your servlet']}
+        levelLabels={{ os: 'JVM / OS' }}
+        steps={[
+          {
+            from: 'Http11Processor', to: 'CoyoteAdapter', label: 'coyote Request/Response',
+            levels: {
+              overview: <p>The parsed HTTP request is handed from the connector (Coyote) to the container (Catalina).</p>,
+              os: <p>Coyote's <code>Request</code> holds the raw bytes as <code>MessageBytes</code> views into the input buffer, without creating Strings until something asks for them. Request and response objects are <b>recycled</b> for the next request instead of being garbage collected.</p>,
+            },
+          },
+          {
+            from: 'CoyoteAdapter', to: 'Valve pipeline', label: 'map Host → Context → Wrapper',
+            levels: {
+              overview: <p>The adapter wraps the request in the servlet API objects and figures out which web app and servlet should handle it.</p>,
+              protocol: <p>The <code>Mapper</code> matches the Host header to a Host, the URL prefix to a Context (web app), and the rest of the path to a Wrapper (servlet), following the servlet mapping rules.</p>,
+            },
+          },
+          {
+            from: 'Valve pipeline', to: 'Valve pipeline', label: 'Engine → Host → Context → Wrapper valves',
+            levels: {
+              overview: <p>The request passes through a chain of valves at each level: access logging, error pages, authentication, remote IP handling.</p>,
+              protocol: <p>Each container has a pipeline ending in a "basic" valve: <code>StandardEngineValve</code>, <code>StandardHostValve</code> (sets the web app class loader, error pages), <code>StandardContextValve</code>, and <code>StandardWrapperValve</code>, which allocates the servlet instance and builds the filter chain.</p>,
+            },
+          },
+          {
+            from: 'Valve pipeline', to: 'Your servlet', label: 'FilterChain → service()',
+            levels: {
+              overview: <p>Your filters run (security, logging, CORS), then the servlet. In Spring Boot that is <code>DispatcherServlet</code>, which finds your <code>@RestController</code> method.</p>,
+              os: <p>This is where most time goes: your code, JSON serialization, database calls. All of it runs on the worker thread unless you use async servlets or reactive code.</p>,
+            },
+          },
+          {
+            from: 'Your servlet', to: 'Http11Processor', label: 'commit, flush, recycle',
+            levels: {
+              overview: <p>The response is written back, the access log entry is recorded, and the objects are cleaned up for reuse.</p>,
+              protocol: <p>The response is <b>committed</b> when headers are sent (first flush or buffer full, 8 KB by default). After that, status and headers can no longer change, which is why errors thrown late in streaming responses produce truncated output instead of a 500.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+]} />
+
+## Internals: system and OS level <Level of="expert" />
+
+**The connector settings that matter, and what they control:**
+
+| Setting | Default | Controls | Symptom when too low |
+|---|---|---|---|
+| `acceptCount` | 100 | Kernel listen backlog | Connection refused / connect timeouts under bursts |
+| `maxConnections` | 8,192 (NIO) | Open connections Tomcat will hold (permit per socket) | New connections wait in the backlog |
+| `maxThreads` | 200 | Concurrent requests being processed | Requests queue; latency climbs while CPU may be idle |
+| `minSpareThreads` | 10 | Threads kept warm | Small latency spikes on bursts |
+| `connectionTimeout` | 60 s (20 s in stock `server.xml`) | Time to wait for request data | Slow clients hold resources longer |
+| `keepAliveTimeout` | = `connectionTimeout` | Idle time before closing a keep-alive connection | Too high: many idle sockets; too low: extra handshakes |
+| `maxHttpHeaderSize` | 8 KB | Header buffer per request | `400` for large cookies or tokens |
+| `maxKeepAliveRequests` | 100 | Requests per connection before closing | Rebalancing behind L4 balancers |
+
+**Three queues in a row.** A request can wait in three places: the kernel's listen backlog (`acceptCount`), Tomcat's open connections (`maxConnections`), and the executor's task queue when all `maxThreads` are busy. Only the last one is visible to Java metrics. When latency rises but CPU is low, the usual cause is **all worker threads blocked** on something slow: a database, a remote API, a lock, or a slow client.
+
+**Memory per connection and per thread.** Each connection costs a file descriptor, socket buffers in the kernel, and Tomcat buffers (header buffer, socket read/write buffers, plus about 33 KB of TLS network buffers for HTTPS). Each **platform worker thread** reserves a stack (`-Xss`, 1 MB by default on 64-bit Linux, committed as it grows) and keeps its thread-local caches. 200 threads is a deliberate compromise between concurrency and memory.
+
+**sendfile.** For large static files (48 KB or more by default), the NIO connector can hand the file to the kernel with `sendfile()`, avoiding copies through the JVM. It only works for plain HTTP: with TLS the bytes must be encrypted in Java. Most deployments let Nginx or a CDN serve static files instead.
+
+**HTTP/2.** Enabled per connector with `<UpgradeProtocol className="org.apache.coyote.http2.Http2Protocol" />`. Each active stream needs a worker thread, limited by `maxConcurrentStreamExecution` (20) per connection. Tomcat does not support HTTP/3.
+
+## In Java <Level of="expert" />
+
+Tomcat *is* Java, so this section covers how the JVM shapes its behavior and limits.
+
+**Platform threads vs virtual threads.** Since Java 21, Tomcat can run requests on virtual threads (`useVirtualThreads="true"` on the connector or executor; in Spring Boot 3.2+, `spring.threads.virtual.enabled=true`). When a request blocks (reading a slow body, waiting for JDBC), the virtual thread unmounts and its carrier platform thread serves other requests. The experiment in the deep dive shows the effect: with 10 threads and 10 slow uploads, a quick request waited 3.9 seconds on platform threads and 7 milliseconds on virtual threads.
+
+Watch out with virtual threads:
+- **Pinning:** before Java 24, a virtual thread blocked inside a `synchronized` block stays pinned to its carrier thread (JEP 491 fixed this in Java 24). Older JDBC drivers and libraries using `synchronized` around I/O can starve the small carrier pool.
+- **Backpressure moves:** with "unlimited" threads, the next bottleneck becomes the database connection pool (HikariCP) or downstream services. Limit concurrency there.
+- **ThreadLocals** are per virtual thread, so large thread-local caches multiply.
+
+**TLS: JSSE vs OpenSSL.** By default the handshake and record encryption run in Java (JSSE), on the worker threads, with heap buffers (see the SSL/TLS topic). Tomcat 11 can use OpenSSL through Java's FFM API (Java 22+) without the native Tomcat Native library, and Tomcat Native (tcnative) still works with the NIO connector. The APR connector was removed in Tomcat 10.1.
+
+**GC and allocation.** Tomcat recycles request, response and buffer objects, so the connector itself allocates little. Most garbage comes from application code (JSON, ORM entities). Long GC pauses stop every worker at once, which shows up as latency spikes across all requests; use G1 or ZGC and size the heap with headroom.
+
+**Class loaders and redeploys.** Each web app has its own class loader, so Tomcat can undeploy and redeploy apps without restarting the JVM. Anything that keeps a reference to the old class loader (threads started by the app, JDBC drivers registered globally, ThreadLocals) leaks the whole app's classes into Metaspace. Tomcat detects many of these and logs warnings; immutable deploys (new container per release) avoid the problem entirely.
+
+**Async servlets.** Servlet 3.0 `request.startAsync()` lets a servlet release the worker thread while waiting (for a message, a remote call) and complete the response later from another thread. Servlet 3.1 added non-blocking I/O (`ReadListener`, `WriteListener`). Spring MVC uses async for `DeferredResult`, `CompletableFuture` and SSE. These help with long waits but make code harder; virtual threads make most of them unnecessary.
+
+**Key JVM and Tomcat flags:**
+
+```properties
+# Spring Boot (application.properties)
+server.tomcat.threads.max=200
+server.tomcat.max-connections=8192
+server.tomcat.accept-count=100
+server.tomcat.connection-timeout=20s
+server.tomcat.keep-alive-timeout=20s
+server.max-http-request-header-size=16KB
+spring.threads.virtual.enabled=true
+server.shutdown=graceful
+server.forward-headers-strategy=native
+```
+
+## Advanced deep dives <Level of="expert" />
+
+<DeepDive title="Why slow clients exhaust Tomcat, and how Nginx in front fixes it" question="CPU is at 10%, the database is fine, but Tomcat stops answering. What is holding all the threads?">
+
+A worker thread is held for the **whole request**, and that includes **network time to the client**. A mobile client uploading a photo at 1 Mbit/s keeps a thread busy for seconds, doing nothing but waiting for bytes. The same happens when writing a large response to a slow client once the socket send buffer is full.
+
+**A measured experiment.** Embedded Tomcat 11.0.29 on Java 21 with only 10 worker threads; 10 slow clients each upload 40 KB at 8 KB/s (5 seconds each); one second later a normal client sends a tiny `GET`. Latency of that GET ([code in the repo](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/tomcat-slow-clients)):
+
+<CostBars unit="ms" rows={[
+  { label: 'Tomcat directly, 10 platform threads', value: 3926, tone: 'bad', note: 'waited for a free thread' },
+  { label: 'Tomcat directly, virtual threads', value: 6.8, tone: 'good', note: 'blocked uploads unmounted' },
+  { label: 'Nginx in front of the same Tomcat', value: 1.9, tone: 'good', note: 'Nginx buffered the uploads' },
+]} />
+
+With the default 200 threads the numbers scale: 200 slow phones on a bad network are enough to make Tomcat unresponsive to everyone else, without any CPU load. This is also the idea behind **Slowloris**-style attacks.
+
+<DiagramTabs tabs={[
+  {
+    label: '(a) Client → Tomcat',
+    content: (
+      <StepDiagram
+        title="(a) The worker thread waits for the slow client"
+        actors={['Slow phone', 'Tomcat worker', 'Your servlet']}
+        steps={[
+          { from: 'Slow phone', to: 'Tomcat worker', label: 'POST headers', levels: { overview: <p>Headers arrive quickly; the Poller dispatches a worker thread.</p> } },
+          { from: 'Tomcat worker', to: 'Your servlet', label: 'getInputStream().read()', levels: { overview: <p>Your servlet starts reading the body.</p> } },
+          { from: 'Slow phone', to: 'Tomcat worker', label: 'body trickles in for 5 s', note: 'thread parked the whole time', levels: { overview: <p>The worker thread is parked waiting for bytes. It cannot serve anyone else. With all threads in this state, new requests queue, even though the CPU is idle.</p>, os: <p>The NIO connector registers read interest with the Poller and parks the worker until data arrives or <code>connectionTimeout</code> fires. Without a separate upload timeout, a slow but steady client can hold it for a long time.</p> } },
+          { from: 'Your servlet', to: 'Slow phone', label: '200 OK (5 s later)', levels: { overview: <p>Only now is the thread free again.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '(b) Client → Nginx → Tomcat',
+    content: (
+      <StepDiagram
+        title="(b) Nginx absorbs the slow part"
+        actors={['Slow phone', 'Nginx', 'Tomcat worker', 'Your servlet']}
+        steps={[
+          { from: 'Slow phone', to: 'Nginx', label: 'POST, body trickles for 5 s', levels: { overview: <p>Nginx receives the upload. One Nginx worker process handles thousands of such connections with an event loop, costing only a few KB of memory each.</p>, os: <p><code>proxy_request_buffering on</code> (the default) makes Nginx read the entire body first, into a memory buffer (<code>client_body_buffer_size</code>) or a temporary file.</p> } },
+          { from: 'Nginx', to: 'Tomcat worker', label: 'complete request at LAN speed', note: 'over a pooled keep-alive connection', levels: { overview: <p>Only when the body is complete does Nginx send the request to Tomcat, over a fast local connection, in milliseconds.</p> } },
+          { from: 'Tomcat worker', to: 'Your servlet', label: 'read body instantly', levels: { overview: <p>The worker thread is held for milliseconds, not seconds.</p> } },
+          { from: 'Your servlet', to: 'Nginx', label: 'response → buffered by Nginx', levels: { overview: <p>On the way back, <code>proxy_buffering on</code> lets Nginx take the whole response quickly and trickle it to the slow client itself, freeing Tomcat again.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+**Everything Nginx takes off Tomcat's hands:**
+
+| Tomcat limitation | How Nginx (or a cloud L7 load balancer) helps |
+|---|---|
+| Threads held by slow uploads and downloads | Request and response buffering; Tomcat only sees fast local clients |
+| TLS handshakes and encryption in Java, on worker threads | TLS terminated in OpenSSL, with session caches, kTLS and HTTP/2 and HTTP/3 to clients |
+| Thousands of idle keep-alive client connections | Nginx holds them cheaply; uses a small pool of upstream keep-alive connections to Tomcat |
+| Static files through the JVM, no `sendfile()` with TLS | Nginx serves them with `sendfile()` and caching headers, or a CDN does |
+| No HTTP/3 | Nginx 1.25+ speaks HTTP/3 to clients, HTTP/1.1 to Tomcat |
+| Little built-in rate limiting or DoS protection | `limit_req`, `limit_conn`, request size limits, timeouts |
+| One JVM is one failure domain; deploys restart it | Load balancing across several Tomcats, passive health checks, zero-downtime rolling deploys |
+| Compression costs JVM CPU | `gzip` / Brotli at the proxy |
+
+**Gotchas when adding Nginx:**
+- Configure `RemoteIpValve` (or `server.forward-headers-strategy=native`) so that Tomcat sees the real client IP and scheme from `X-Forwarded-For` and `X-Forwarded-Proto`, or redirects will point to `http://`.
+- `client_max_body_size` defaults to 1 MB: larger uploads get `413` from Nginx before Tomcat sees them.
+- Turn **off** `proxy_buffering` for Server-Sent Events and streaming responses, and pass `Upgrade` headers for WebSockets.
+- Use upstream `keepalive` with `proxy_http_version 1.1` and an empty `Connection` header, or Nginx opens a new connection to Tomcat for every request.
+
+**The alternatives are complementary.** Virtual threads remove the thread-exhaustion problem inside Tomcat, but not TLS cost, static file serving, HTTP/3, buffering against huge or malicious bodies, or multi-instance load balancing. In Kubernetes, the "Nginx" role is usually played by the ingress controller or cloud load balancer.
+
+</DeepDive>
+
+## In production <Level of="intermediate" />
+
+- **Typical layout:** client → CDN or cloud L7 load balancer (TLS, HTTP/2 and HTTP/3) → Nginx or ingress (optional) → several Tomcat instances (plain HTTP or re-encrypted TLS) → databases and services.
+- **Sizing threads:** `maxThreads` ≈ requests per second × average request time in seconds, plus headroom. A service doing 500 req/s at 100 ms needs about 50 busy threads; 200 gives room for latency spikes. Raising it blindly moves the queue to the database pool.
+- **Timeouts:** set client-facing timeouts at the proxy, `connectionTimeout` at Tomcat, and short timeouts on every outbound call, so a slow dependency cannot hold all threads.
+- **Graceful shutdown and health:** use readiness checks, connection draining and Spring Boot graceful shutdown (see the Load Balancers topic).
+- **Security hygiene:** keep Tomcat patched, remove the default `webapps` (manager, examples), keep the AJP connector disabled unless needed, never allow `readonly=false` on the default servlet.
+
+<Callout type="production">
+What to monitor (JMX, Micrometer `tomcat.*` metrics): busy vs max threads (`tomcat.threads.busy`), current connections vs `maxConnections`, request rate and errors, request time percentiles, and on the JVM: GC pauses, heap after GC, Metaspace, and thread count. A thread dump (`jstack`) during an incident shows exactly what every worker is waiting on.
+</Callout>
+
+## Flavors and vendors <Level of="intermediate" />
+
+| Option | What it is |
+|---|---|
+| **Apache Tomcat** | The standalone server, with `server.xml` and WAR deployment |
+| **Embedded Tomcat** | `tomcat-embed-core`, used by Spring Boot's default web starter |
+| **Apache TomEE** | Tomcat plus Jakarta EE APIs (CDI, JPA, JAX-RS) |
+| **Red Hat JBoss Web Server** | Commercially supported Tomcat + httpd |
+| **Eclipse Jetty** | The main open-source alternative; strong in embedded use, supports HTTP/3 |
+| **Undertow** | Red Hat's server behind WildFly and Quarkus classic; an option in Spring Boot |
+| **Netty / Reactor Netty** | Event-loop server behind Spring WebFlux, not a servlet container |
+| **Open Liberty, Payara, GlassFish** | Full Jakarta EE application servers |
+
+## Real-world problems and incidents <Level of="expert" />
+
+<Incident title="Ghostcat (CVE-2020-1938)" when="February 2020">
+The AJP connector, enabled by default on port 8009 for years, trusted request attributes from the proxy. An attacker who could reach port 8009 could read any file in the web app (configuration, credentials), and in some setups execute code. Many servers exposed it to the internet by accident. Tomcat then disabled AJP by default and required a secret. Lesson: disable unused connectors, and never expose internal protocols.
+</Incident>
+
+<Incident title="Partial PUT remote code execution (CVE-2025-24813)" when="March 2025">
+With writes enabled on the default servlet and file-based session persistence, a crafted partial PUT request could lead to remote code execution. Exploit attempts appeared within about 30 hours of disclosure. Lesson: non-default settings like `readonly=false` widen the attack surface; patch quickly.
+</Incident>
+
+<Incident title="Thread pool exhaustion from a slow dependency">
+A downstream API slows from 50 ms to 10 seconds. Every request that calls it holds a worker thread, all 200 threads fill up within seconds, and the whole service stops responding, including health checks and endpoints that never touch that API. Lesson: timeouts and circuit breakers on every outbound call, bulkheads (separate pools) for risky dependencies, or virtual threads with concurrency limits.
+</Incident>
+
+<Incident title="Slow-client and Slowloris attacks">
+Clients that send headers or bodies very slowly hold server resources. The 2009 Slowloris tool took down Apache httpd servers with a single machine; Tomcat's NIO connector holds no thread while headers arrive, but slow request bodies still hold worker threads, as the deep dive shows. Lesson: buffer and enforce timeouts at a reverse proxy.
+</Incident>
+
+<Incident title="Metaspace leaks after hot redeploys">
+Repeatedly redeploying a WAR without restarting Tomcat leaks old class loaders (via ThreadLocals, JDBC drivers, threads) until the JVM throws `OutOfMemoryError: Metaspace`. Lesson: restart the JVM on deploy, or deploy immutable containers.
+</Incident>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'The most widely used and documented Java server',
+    'Simple blocking programming model that every Java developer knows',
+    'Default in Spring Boot, embedded as a library',
+    'Mature, stable, frequent security releases',
+    'Virtual threads remove the classic thread-per-request limit',
+  ]}
+  cons={[
+    'Thread-per-request: slow clients and dependencies exhaust threads',
+    'TLS in Java by default: more CPU, memory copies and GC than native stacks',
+    'No HTTP/3; HTTP/2 streams each need a thread',
+    'Not built to face the internet alone: needs a proxy for buffering, rate limits and static files',
+    'JVM warm-up and memory footprint per instance',
+  ]}
+/>
+
+## Alternatives and comparisons
+
+| Server | Model | Strengths | When to choose |
+|---|---|---|---|
+| **Tomcat** | Thread per request (or virtual threads), NIO connector | Ubiquitous, simple, Spring Boot default | Most Spring MVC applications |
+| **Jetty** | Thread pool with adaptive execution, NIO | Embeddable, HTTP/3, flexible | Embedded servers, HTTP/3 needs |
+| **Undertow** | XNIO I/O threads + worker pool | Lightweight, fast | WildFly, Quarkus classic |
+| **Netty (Spring WebFlux)** | Event loop, non-blocking | Many concurrent connections with few threads | Streaming, gateways, high-concurrency I/O |
+| **Nginx / Envoy** | Event loop, native code | TLS, buffering, static files, proxying | In front of any of the above, not instead of them |
+
+## Market today and the future
+
+- **Tomcat remains the default** Java web server through Spring Boot, and most Spring Boot 3 apps run on Tomcat 10.1, moving to Tomcat 11 with Spring Boot 4.
+- **Virtual threads changed the trade-off:** the blocking servlet model now scales almost as well as reactive code for I/O-bound services, reducing the reasons to move to WebFlux.
+- **Tomcat 9 support ends on 31 March 2027,** which pushes the last `javax.*` applications to migrate to `jakarta.*`.
+- **Native OpenSSL through FFM** in Tomcat 11 makes high-performance TLS possible without a separate native library.
+- **The edge is someone else's job:** in Kubernetes and the cloud, TLS, HTTP/3, rate limiting and buffering live in ingress controllers, service meshes and cloud load balancers, and Tomcat focuses on running application code.
+
+## References
+
+- [Apache Tomcat 11 HTTP connector reference](https://tomcat.apache.org/tomcat-11.0-doc/config/http.html)
+- [Apache Tomcat home: versions and news](https://tomcat.apache.org/) and [Tomcat 9 end of support](https://tomcat.apache.org/tomcat-9.0.x-eos)
+- [Tomcat SSL/TLS configuration](https://tomcat.apache.org/tomcat-11.0-doc/ssl-howto.html) and [HTTP/2 configuration](https://tomcat.apache.org/tomcat-11.0-doc/config/http2.html)
+- [JEP 444: Virtual Threads](https://openjdk.org/jeps/444) and [JEP 491: Synchronize virtual threads without pinning](https://openjdk.org/jeps/491)
+- [Ghostcat CVE-2020-1938 (Tomcat security advisories)](https://tomcat.apache.org/security-9.html)
+- [CVE-2025-24813 (Tomcat security advisories)](https://tomcat.apache.org/security-11.html)
+- [Nginx proxy module: buffering](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_request_buffering)
+- [Experiment code: slow clients vs Tomcat threads](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/tomcat-slow-clients)
