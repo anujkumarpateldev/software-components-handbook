@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useCompleted } from '@/lib/progress';
+import ReadAloud from '@/components/ReadAloud';
 
 type Pillar = 'tech' | 'internals' | 'experience';
 interface Heading { id: string; text: string; pillar: Pillar; top: number }
@@ -86,6 +87,7 @@ export default function TopicLayout({
 
   return (
     <div className="topic-grid">
+      <ReadAloud key={topicId} />
       <article className="topic">
         {hero}
         <div className="pillars">
