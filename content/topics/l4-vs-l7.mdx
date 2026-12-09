@@ -1,0 +1,356 @@
+export const tagline = 'Layer 4 moves bytes between IP addresses and ports. Layer 7 understands the messages inside them. Knowing which layer a component works at tells you what it can see, what it can do, and what it costs.';
+
+## TL;DR <Level of="beginner" />
+
+- "Layer 4" and "Layer 7" come from the **OSI model**. L4 is the **transport** layer (TCP, UDP, QUIC's UDP transport). L7 is the **application** layer (HTTP, gRPC, SMTP, database protocols).
+- An **L4** component sees only addresses and ports: source IP, destination IP, ports, protocol. It forwards connections or packets without understanding them.
+- An **L7** component reads the actual request: URL path, headers, cookies, method, gRPC service name. It can route, rewrite, cache, retry, and authenticate.
+- L4 is **faster, cheaper and protocol-agnostic**. L7 is **smarter but costs more CPU and memory**, and usually has to terminate TLS to see anything.
+- L4 balances **connections**. L7 balances **requests**. This difference explains many production surprises, such as one overloaded server behind a load balancer when using gRPC or WebSockets.
+
+## Why it exists <Level of="beginner" />
+
+Networks are built in layers so that each layer can change without breaking the others. Your browser does not care whether the bytes travel over Wi-Fi or fiber, and the cable does not care whether the bytes are HTTP or SSH.
+
+Two models describe these layers. The **OSI model** (ISO, 1984) has seven layers and gives us the vocabulary ("L4", "L7"). The **TCP/IP model** is what the internet actually runs, with four layers. Engineers use OSI numbers even when talking about TCP/IP.
+
+| OSI layer | Name | TCP/IP layer | What it deals with | Examples |
+|---|---|---|---|---|
+| 7 | Application | Application | The meaning of messages | HTTP, gRPC, DNS, SMTP, PostgreSQL protocol |
+| 6 | Presentation | Application | Encoding, encryption | TLS (often placed here), JSON, Protobuf |
+| 5 | Session | Application | Dialogues between apps | Rarely separate in practice |
+| 4 | Transport | Transport | Process-to-process delivery, ports | TCP, UDP |
+| 3 | Network | Internet | Host-to-host routing | IP, ICMP |
+| 2 | Data link | Link | One hop on a local network | Ethernet, Wi-Fi, ARP |
+| 1 | Physical | Link | Signals on a wire or radio | Copper, fiber, radio |
+
+<Callout title="Where does TLS live?">
+TLS does not fit neatly into any OSI layer. It runs on top of TCP (L4) and below HTTP (L7), so you will see it called L5, L6 or "L4.5". What matters in practice: an L4 device sees TLS only as encrypted bytes, except for the unencrypted ClientHello, which carries the hostname (SNI).
+</Callout>
+
+## Mental model and architecture <Level of="beginner" />
+
+Think of a letter in an envelope.
+
+- **Layer 4 reads the envelope**: who it is from and which address and apartment number (port) it goes to. It can forward the envelope very quickly, but has no idea what is inside.
+- **Layer 7 opens the envelope and reads the letter**: "Please send me order 42". It can decide who should answer based on the content, add a note, or answer from a copy it already has. Opening every letter takes time.
+
+What each layer can see in one HTTPS request:
+
+| Field | L3 (IP) | L4 (TCP) | L4 + SNI peek | L7 (after TLS termination) |
+|---|---|---|---|---|
+| Source and destination IP | ✓ | ✓ | ✓ | ✓ |
+| Ports, TCP flags | | ✓ | ✓ | ✓ |
+| Hostname (SNI) | | | ✓ | ✓ |
+| HTTP method, path, query | | | | ✓ |
+| Headers, cookies, JWT | | | | ✓ |
+| Request body | | | | ✓ |
+
+## How it works, step by step <Level of="intermediate" />
+
+The same request to `https://shop.example.com/api/orders`, through an L4 load balancer and through an L7 proxy:
+
+<DiagramTabs tabs={[
+  {
+    label: '(a) L4 load balancer',
+    content: (
+      <StepDiagram
+        title="(a) L4: one TCP connection, forwarded"
+        actors={['Client', 'L4 load balancer', 'Backend']}
+        steps={[
+          {
+            from: 'Client', to: 'L4 load balancer', label: 'TCP SYN to VIP:443',
+            levels: {
+              overview: <p>The client connects to the load balancer's virtual IP (VIP). It thinks it is talking to "the server".</p>,
+              protocol: <p>A normal TCP SYN to the VIP on port 443. The balancer looks only at the 5-tuple: source IP, source port, destination IP, destination port, protocol.</p>,
+              os: <p>The balancer hashes the 5-tuple to pick a backend, and records the choice in a connection table so that every later packet of this connection goes to the same backend. In Linux this is conntrack (netfilter) or IPVS; in eBPF balancers it is a BPF map.</p>,
+              hardware: <p>High-end L4 balancers run in XDP, inside the network driver, before the kernel even allocates a socket buffer. A single core can forward millions of packets per second.</p>,
+            },
+          },
+          {
+            from: 'L4 load balancer', to: 'Backend', label: 'same SYN, forwarded',
+            note: 'NAT, tunnel or DSR',
+            levels: {
+              overview: <p>The balancer passes the packet on to the chosen backend. It does not create a new connection.</p>,
+              protocol: <p>Three ways to forward: <b>NAT</b> (rewrite the destination IP; replies must return through the balancer), <b>tunneling</b> (wrap the packet in IP-in-IP or GUE), or <b>Direct Server Return</b> (rewrite only the MAC address; the backend answers the client directly).</p>,
+              os: <p>With NAT, the backend sees the balancer's IP unless the balancer preserves the client IP or adds the <b>PROXY protocol</b> header.</p>,
+            },
+          },
+          {
+            from: 'Backend', to: 'Client', label: 'SYN-ACK, TLS handshake',
+            note: 'end-to-end with the backend',
+            levels: {
+              overview: <p>The TCP and TLS handshakes happen between the client and the backend. The balancer only relays packets.</p>,
+              protocol: <p>The backend holds the TLS certificate and private key. The balancer cannot read or change anything inside the encrypted stream (TLS passthrough).</p>,
+            },
+          },
+          {
+            from: 'Client', to: 'Backend', label: 'GET /api/orders (encrypted)',
+            note: 'every request on this connection → same backend',
+            levels: {
+              overview: <p>All requests on this connection go to the same backend, for as long as the connection lives.</p>,
+              protocol: <p>The balancer cannot route <code>/api</code> and <code>/images</code> to different services, add headers, or retry a failed request. It balances <b>connections</b>, not requests.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '(b) L7 proxy',
+    content: (
+      <StepDiagram
+        title="(b) L7: two connections, request-aware"
+        actors={['Client', 'L7 proxy', 'Backend']}
+        steps={[
+          {
+            from: 'Client', to: 'L7 proxy', label: 'TCP + TLS handshake',
+            levels: {
+              overview: <p>The proxy is the real endpoint for the client. It accepts the connection and terminates TLS.</p>,
+              protocol: <p>The proxy holds the certificate. Once TLS ends here, it can read everything the client sends.</p>,
+              os: <p>Each client connection is a socket in the proxy process (Nginx, Envoy, HAProxy), with its own buffers and TLS state, served by an event loop with <code>epoll</code>.</p>,
+            },
+          },
+          {
+            from: 'Client', to: 'L7 proxy', label: 'GET /api/orders, Host, Cookie',
+            levels: {
+              overview: <p>The proxy reads and understands the HTTP request.</p>,
+              protocol: <p>It parses the method, path, headers and maybe the body, then applies rules: route <code>/api/*</code> to the orders service, check a JWT, enforce rate limits, pick a backend by least requests.</p>,
+              os: <p>Parsing costs CPU per request, not per packet, and the proxy must buffer at least the headers. This is why an L7 proxy handles far fewer operations per core than an L4 balancer.</p>,
+            },
+          },
+          {
+            from: 'L7 proxy', to: 'Backend', label: 'GET /api/orders + X-Forwarded-For',
+            note: 'separate, pooled connection',
+            levels: {
+              overview: <p>The proxy sends the request to the backend over its own connection, often one it keeps open and reuses.</p>,
+              protocol: <p>The proxy adds headers like <code>X-Forwarded-For</code> (client IP) and <code>X-Forwarded-Proto</code>, may convert HTTP/1.1 to HTTP/2, and may re-encrypt with TLS to the backend.</p>,
+              os: <p>Connection pooling means 10,000 client connections might become 50 backend connections. Backends see the proxy's IP, so they rely on the forwarded headers for the real client IP.</p>,
+            },
+          },
+          {
+            from: 'Backend', to: 'L7 proxy', label: '200 OK + body',
+            levels: {
+              overview: <p>The backend answers the proxy.</p>,
+              protocol: <p>If the backend fails or times out, the proxy can retry the request on another backend, which an L4 balancer cannot do safely.</p>,
+            },
+          },
+          {
+            from: 'L7 proxy', to: 'Client', label: '200 OK (compressed, maybe cached)',
+            levels: {
+              overview: <p>The proxy returns the response, possibly compressed, cached for the next client, or with headers added or removed.</p>,
+              protocol: <p>The next request on the same client connection can go to a <b>different</b> backend. L7 balances <b>requests</b>.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+]} />
+
+## Internals: system and OS level <Level of="expert" />
+
+**L4 can run in the kernel, or even in the NIC driver.** Because it only needs packet headers, L4 forwarding does not need a full TCP stack:
+
+| Technique | Where it runs | Used by |
+|---|---|---|
+| iptables / netfilter + conntrack | Kernel | kube-proxy (iptables mode), Docker port mapping |
+| IPVS | Kernel | kube-proxy (IPVS mode), classic LVS clusters |
+| eBPF on tc / XDP | Kernel, in the driver | Katran (Meta), Cilium, Cloudflare Unimog |
+| Userspace L4 proxy | Process with two sockets | HAProxy `mode tcp`, Nginx `stream`, Envoy `tcp_proxy` |
+| Hardware / SmartNIC | Network card or appliance | F5, cloud providers' internal fabrics |
+
+A **userspace L4 proxy** (like Nginx `stream`) is different from a kernel L4 balancer: it terminates TCP on both sides, so there are two TCP connections, but it never parses the payload. On Linux it can move bytes between the two sockets with `splice()` without copying them into user memory.
+
+**Consistent hashing.** L4 balancers must send every packet of a connection to the same backend, even when balancers or backends are added and removed. Google's Maglev (2016) and Meta's Katran use consistent hashing so that only a small share of connections move when the backend set changes.
+
+**The connection table is a limit.** Stateful L4 (NAT, conntrack) keeps an entry per connection. When it fills, new connections are dropped, and the kernel logs `nf_conntrack: table full, dropping packet`. Check `net.netfilter.nf_conntrack_max`.
+
+**L7 costs per request.** An L7 proxy must:
+1. Accept TCP and complete the TLS handshake (the expensive part, see the TLS topic).
+2. Read and buffer bytes until it has full HTTP headers.
+3. Parse them, match routes, run filters (auth, rate limiting, WAF rules).
+4. Pick a backend connection from a pool and write the request.
+5. Stream the response back, maybe compressing it.
+
+Very roughly, an eBPF L4 balancer forwards millions of packets per second per core, while an L7 proxy handles tens of thousands of HTTPS requests per second per core, depending on TLS, request size and filters.
+
+**HTTP/2 and HTTP/3 change the picture.** With HTTP/2, many requests share one TCP connection, so L4 balancing gets coarser. HTTP/3 runs over QUIC on **UDP**, so classic TCP-based L4 balancers do not apply directly: they must route by QUIC connection ID so that a client that changes IP (Wi-Fi to 5G) still reaches the same backend.
+
+## In Java <Level of="expert" />
+
+Java applications are almost always **L7 endpoints**: Tomcat, Jetty, Undertow and Netty parse HTTP. Java rarely implements L4 forwarding, because that work belongs in the kernel. What matters for Java engineers is how the JVM behaves **behind** L4 and L7 components.
+
+**Java as an L7 proxy.** Spring Cloud Gateway and Netflix Zuul 2 are L7 gateways built on Netty. They hold two connections per request path (client and backend) and run filters per request. Netty's native epoll transport can do zero-copy L4-style forwarding with `EpollSocketChannel.spliceTo()`, but L7 work still allocates `ByteBuf`s per request; Netty pools them off-heap to reduce GC.
+
+**Seeing the real client IP.** Behind an L7 proxy, `request.getRemoteAddr()` returns the proxy's IP. Enable Tomcat's `RemoteIpValve` or Spring Boot's `server.forward-headers-strategy=native` to use `X-Forwarded-For` and `X-Forwarded-Proto`. Only trust those headers from your own proxies (`internalProxies`), otherwise clients can spoof their IP. Behind an L4 balancer with NAT, use the PROXY protocol (supported by Jetty and Netty; Tomcat needs it handled by a proxy in front).
+
+**Connection pools and L4 balancers.** Java HTTP clients (Apache HttpClient, OkHttp, `java.net.http.HttpClient`) and JDBC pools (HikariCP) keep connections open. Behind an L4 balancer, two problems appear:
+- **Imbalance:** long-lived pooled connections stick to the backends they first reached. New backends added during scale-out receive almost no traffic until connections are recycled. Set a maximum connection lifetime (HikariCP `maxLifetime`, HttpClient time-to-live).
+- **Silent idle timeouts:** the balancer drops idle connections (AWS NLB: 350 seconds by default, ALB: 60 seconds) without telling the client. The next request on that pooled connection fails with `Connection reset`. Keep the pool's idle timeout **shorter** than the balancer's.
+
+**DNS caching.** L7 and cloud balancers change IP addresses. The JVM caches successful DNS lookups for 30 seconds by default (`networkaddress.cache.ttl`), but older setups with a security manager cached them forever. Set it explicitly in `java.security` for long-running services.
+
+**gRPC-Java.** gRPC uses one long-lived HTTP/2 connection per target. Behind an L4 balancer, all of a client's calls go to one backend. Use an L7 balancer that understands HTTP/2, or gRPC's client-side load balancing (`round_robin` policy with DNS or xDS). See the deep dive below.
+
+## Advanced deep dives <Level of="expert" />
+
+<DeepDive title="Why gRPC and WebSockets break behind an L4 load balancer" question="We added three more servers, so why is one of them still at 100% CPU and the others idle?">
+
+An L4 balancer makes **one decision per connection**. With HTTP/1.1, clients open many short connections, so connection-level balancing spreads load well. **gRPC** (HTTP/2) and **WebSockets** keep a few connections open for minutes or hours, and send thousands of requests or messages over each one.
+
+Example: 3 client pods, each with one gRPC channel (one HTTP/2 connection), calling a service with 6 backends behind an L4 balancer. Share of requests each backend receives:
+
+<CostBars unit="%" rows={[
+  { label: 'Backend 1', value: 34, tone: 'bad', note: 'holds client A' },
+  { label: 'Backend 2', value: 33, tone: 'bad', note: 'holds client B' },
+  { label: 'Backend 3', value: 33, tone: 'bad', note: 'holds client C' },
+  { label: 'Backends 4 to 6', value: 0, tone: 'good', note: 'idle, no connections' },
+]} />
+
+With an L7 balancer that understands HTTP/2, each request is balanced separately, and every backend gets about 17%.
+
+<DiagramTabs tabs={[
+  {
+    label: '(a) L4: per connection',
+    content: (
+      <StepDiagram
+        title="(a) L4 balances the connection once"
+        actors={['gRPC client', 'L4 balancer', 'Backend 1', 'Backend 2']}
+        steps={[
+          { from: 'gRPC client', to: 'L4 balancer', label: 'HTTP/2 connect', levels: { overview: <p>The client opens one long-lived HTTP/2 connection.</p> } },
+          { from: 'L4 balancer', to: 'Backend 1', label: 'connection → B1', levels: { overview: <p>The balancer hashes the connection to Backend 1, once.</p> } },
+          { from: 'gRPC client', to: 'Backend 1', label: 'call 1…10,000', note: 'all on the same stream set', levels: { overview: <p>Every call is a new HTTP/2 stream on the same connection, so every call lands on Backend 1. Backend 2 sits idle.</p>, protocol: <p>The balancer never sees individual calls: they are HTTP/2 frames inside one TCP (often TLS-encrypted) byte stream.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '(b) L7: per request',
+    content: (
+      <StepDiagram
+        title="(b) L7 balances every call"
+        actors={['gRPC client', 'L7 proxy', 'Backend 1', 'Backend 2']}
+        steps={[
+          { from: 'gRPC client', to: 'L7 proxy', label: 'HTTP/2 connect', levels: { overview: <p>The client still opens one connection, but to the proxy.</p> } },
+          { from: 'L7 proxy', to: 'Backend 1', label: 'call 1', levels: { overview: <p>The proxy decodes HTTP/2 frames, sees each call as a separate request, and picks a backend for it.</p> } },
+          { from: 'L7 proxy', to: 'Backend 2', label: 'call 2', levels: { overview: <p>The next call goes to another backend, over the proxy's own pooled connection.</p>, protocol: <p>Envoy, Linkerd, Nginx (<code>grpc_pass</code>), and cloud L7 balancers that support HTTP/2 to backends all work this way.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+**Fixes, from simplest to most flexible:**
+1. Put an **L7 balancer** that speaks HTTP/2 to backends in front of the service.
+2. Use **client-side load balancing**: the client resolves all backend IPs (Kubernetes headless service + DNS, or xDS) and spreads calls itself, for example gRPC-Java's `round_robin` policy.
+3. Use a **service mesh** sidecar (Envoy, Linkerd) that does L7 balancing next to every pod.
+4. As a stopgap, set a **maximum connection age** on the server (gRPC `maxConnectionAge`) so that clients reconnect periodically and get rebalanced.
+
+**WebSockets** have the same problem and no per-message fix, because each socket is a stateful conversation with one backend. Balance on connection count ("least connections"), cap connections per backend, and drain connections gradually during deploys.
+
+</DeepDive>
+
+## In production <Level of="intermediate" />
+
+**Choosing between L4 and L7:**
+
+| Need | Pick |
+|---|---|
+| Non-HTTP protocols (databases, MQTT, SMTP, game servers, custom TCP/UDP) | L4 |
+| Extreme throughput or millions of connections, lowest latency | L4 |
+| End-to-end encryption, the balancer must not see plaintext | L4 (TLS passthrough) |
+| Routing by path, host, header or cookie | L7 |
+| Retries, timeouts, circuit breaking, canary releases by header | L7 |
+| TLS termination, WAF, authentication, rate limiting, caching | L7 |
+| gRPC, HTTP/2 with long-lived connections | L7 (or client-side balancing) |
+
+**A very common layout** uses both: an L4 balancer at the edge spreads connections across a fleet of L7 proxies, which then route requests to services. Google (Maglev in front of GFEs), Meta (Katran in front of Proxygen) and Cloudflare all use this pattern, and so does a Kubernetes cluster with a cloud NLB in front of an ingress controller.
+
+**Health checks differ too.** An L4 health check only proves the port accepts TCP connections. An L7 health check calls something like `GET /health` and checks the status code, so it catches an app that is up but broken.
+
+**Timeouts must line up.** Each hop has its own idle timeout. The rule: each component closer to the client should time out **after** the one behind it, or the front hop sends requests into connections that the back hop already closed.
+
+<Callout type="production">
+What to monitor: at L4, active connections, new connections per second, and dropped packets or connection-table usage. At L7, requests per second, latency percentiles, 5xx rates by backend, retries, and upstream connection pool usage. Compare per-backend request counts to spot connection-level imbalance.
+</Callout>
+
+## Flavors and vendors <Level of="intermediate" />
+
+| | Layer 4 | Layer 7 |
+|---|---|---|
+| **AWS** | Network Load Balancer (NLB), Gateway Load Balancer | Application Load Balancer (ALB), CloudFront, API Gateway |
+| **Google Cloud** | Network Load Balancer (Maglev-based) | Application Load Balancer (Google Front End, Envoy-based) |
+| **Azure** | Azure Load Balancer | Application Gateway, Front Door |
+| **Open source** | IPVS, Katran, Cilium, HAProxy `mode tcp`, Nginx `stream` | Nginx, HAProxy `mode http`, Envoy, Traefik, Caddy |
+| **Java ecosystem** | (rare) Netty-based TCP proxies | Spring Cloud Gateway, Zuul 2 |
+| **Kubernetes** | Service (kube-proxy), Gateway API `TCPRoute` / `UDPRoute` | Ingress, Gateway API `HTTPRoute` / `GRPCRoute` |
+
+## Real-world problems and incidents <Level of="expert" />
+
+<Incident title="Cloudflare global outage from an L7 WAF rule" when="July 2, 2019">
+A new WAF rule contained a regular expression that backtracked catastrophically. Every L7 proxy that ran it pegged its CPU at 100%, and Cloudflare served 502 errors worldwide for about 27 minutes. Lesson: L7 means your proxies run logic on every request, and that logic can take the whole edge down. Test performance of rules, and roll out L7 config gradually.
+</Incident>
+
+<Incident title="Random 502s from keep-alive timeout mismatch">
+A classic with AWS ALB: Node.js servers close idle keep-alive connections after 5 seconds by default, while the ALB keeps them for 60 seconds. When the ALB reuses a connection the backend just closed, the client gets a 502. The same happens with Java servers if their keep-alive timeout is shorter than the balancer's. Fix: make the backend's idle timeout longer than the balancer's.
+</Incident>
+
+<Incident title="Connection table full on a busy L4 node">
+Kubernetes nodes and NAT gateways handling many short connections fill the conntrack table, and the kernel silently drops new connections (`nf_conntrack: table full`). It looks like random timeouts. Fix: raise `nf_conntrack_max`, reduce TIME_WAIT churn with keep-alive, or move to eBPF-based datapaths with larger maps.
+</Incident>
+
+<Incident title="Lost or spoofed client IPs">
+After moving from an L7 balancer to an L4 balancer with NAT, rate limiting and audit logs suddenly saw one IP for all users: the balancer's. The reverse also happens: apps that blindly trust `X-Forwarded-For` let attackers forge their IP. Preserve client IPs explicitly (PROXY protocol or IP preservation) and trust forwarded headers only from known proxies.
+</Incident>
+
+## Advantages and disadvantages
+
+Working at **Layer 7** compared to Layer 4:
+
+<ProsCons
+  pros={[
+    'Routes by path, host, header, cookie or gRPC method',
+    'Balances individual requests, fixing HTTP/2 and gRPC imbalance',
+    'Can retry, time out and circuit-break per request',
+    'One place for TLS, auth, WAF, rate limits, caching and compression',
+    'Rich metrics per route and status code',
+  ]}
+  cons={[
+    'Much more CPU and memory per request than L4',
+    'Must terminate TLS, so it holds keys and sees plaintext',
+    'Only works for protocols it understands',
+    'Adds latency and another hop that can fail',
+    'Complex config and logic can cause outages of its own',
+  ]}
+/>
+
+## Alternatives and comparisons
+
+Ways to spread traffic across servers, beyond a central L4 or L7 balancer:
+
+| Approach | Layer | How it works | Trade-off |
+|---|---|---|---|
+| **DNS load balancing / GSLB** | "L3.5" | DNS returns different IPs per client or region | Coarse; clients and resolvers cache answers |
+| **Anycast** | L3 | Same IP announced from many locations; routing picks the nearest | Needs BGP; used by CDNs and DNS providers |
+| **Client-side load balancing** | L7 in the client | Client knows all backends and picks per request (gRPC xDS, Spring Cloud LoadBalancer) | Every client needs the logic and discovery |
+| **Service mesh sidecars** | L4 + L7 per pod | Envoy or Linkerd proxy next to every app | Powerful, but a proxy per pod costs resources |
+| **Sidecarless mesh (Istio ambient)** | L4 per node, L7 optional | A per-node L4 proxy (ztunnel) handles mTLS; L7 "waypoint" proxies only where needed | Pay L7 cost only where you need L7 features |
+
+## Market today and the future
+
+- **eBPF is taking over L4.** Kernel-bypass and XDP balancers (Katran, Cilium, Cloudflare Unimog) replace iptables and dedicated appliances. Kubernetes networking is moving from iptables-based kube-proxy to eBPF datapaths.
+- **Splitting L4 and L7 explicitly.** Istio's ambient mode (GA since 2024) separates a cheap L4 layer for every workload from optional L7 proxies, a direct response to the cost of running L7 everywhere.
+- **Kubernetes Gateway API** (v1.0 in 2023) makes the layer explicit in config: `TCPRoute`, `UDPRoute`, `TLSRoute` for L4 and `HTTPRoute`, `GRPCRoute` for L7, replacing the HTTP-only Ingress.
+- **QUIC and HTTP/3 blur the layers.** Transport now runs over UDP and is encrypted, so L4 balancers must learn to route by QUIC connection IDs, which the IETF QUIC-LB work standardizes.
+- **Encrypted Client Hello (ECH)** hides the SNI, which removes the hostname that "L4 + SNI" routing relies on. Balancers that route by SNI will need to terminate ECH or move to full L7.
+
+## References
+
+- [Maglev: A Fast and Reliable Software Network Load Balancer (Google, NSDI 2016)](https://research.google/pubs/maglev-a-fast-and-reliable-software-network-load-balancer/)
+- [Katran: Meta's open-source XDP L4 load balancer](https://github.com/facebookincubator/katran)
+- [Cloudflare: Details of the July 2, 2019 outage](https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019/)
+- [gRPC: Load balancing](https://grpc.io/blog/grpc-load-balancing/)
+- [Kubernetes Gateway API](https://gateway-api.sigs.k8s.io/)
+- [HAProxy PROXY protocol specification](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt)
+- [AWS: Network Load Balancer idle timeout](https://docs.aws.amazon.com/elasticloadbalancing/latest/network/network-load-balancers.html)
