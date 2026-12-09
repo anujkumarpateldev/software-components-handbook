@@ -32,7 +32,7 @@ categories:
       - id: ssl-tls
         name: SSL / TLS
         summary: SSL vs TLS, versions, the handshake, certificates, and where TLS lives (OS, libraries, app servers).
-        status: planned
+        status: drafting
         wave: 1
 
   - id: traffic-servers

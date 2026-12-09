@@ -1,21 +1,40 @@
 # Software Components Handbook
 
 An interactive guide to the components every software engineer works with:
-TLS, Nginx, Tomcat, Redis, Kafka, S3, EC2, CDNs and more.
+TLS, HTTP, load balancers, Nginx, Tomcat, Redis, Kafka, S3, EC2, CDNs and more.
 
-Each topic goes from a high-level picture down to system and machine level,
-with interactive diagrams, and covers what makes this handbook different:
+Every topic goes from the big picture down to the kernel and hardware, then out
+into production. Three pillars make it different:
 
 - **Tech**: what it is, architecture, and how it works.
-- **Internals**: system, OS and hardware level detail.
-- **Experience**: how it is run in production, real incidents and problems,
-  vendor flavors from different companies, the market today, and where it is heading.
+- **Internals**: system, OS and hardware level detail, with interactive
+  step-by-step diagrams that zoom from "big picture" to "hardware".
+- **Experience**: how it runs in production, vendor flavors from different
+  companies, real incidents, the market today, and where it is heading.
 
-## Structure
+## Run locally
 
-- `content/catalog.yaml` lists every category and topic. Add new topics there.
-- Topic pages and the app itself are added in the next steps.
+```bash
+npm install
+npm run dev        # http://localhost:3000
+npm run build      # static site in ./out
+```
 
-## Status
+## Project layout
 
-Early stage. See `content/catalog.yaml` for planned topics.
+| Path | What it is |
+|---|---|
+| `content/catalog.yaml` | Every category and topic. Add new topics here first. |
+| `content/topics/<id>.mdx` | One file per topic. Only topics with a file get a page. |
+| `content/topics/_template.mdx` | The section template every topic follows. |
+| `components/StepDiagram.tsx` | Interactive step-through sequence diagram with depth levels. |
+| `components/Blocks.tsx` | `Callout`, `Level`, `Incident`, `ProsCons` blocks for MDX. |
+| `app/` | Next.js pages (home + topic page). |
+| `.github/workflows/deploy.yml` | Builds and deploys to GitHub Pages on every push to `main`. |
+
+## Adding a topic
+
+1. Add the topic to `content/catalog.yaml` with `status: drafting`.
+2. Copy `content/topics/_template.mdx` to `content/topics/<id>.mdx` and fill in every section.
+3. Use `<StepDiagram>` for the core flow, `<Incident>` for real outages, `<ProsCons>` for trade-offs.
+4. Set `status: published` when it is reviewed.

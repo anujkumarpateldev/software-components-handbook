@@ -1,0 +1,266 @@
+# SSL / TLS
+
+> TLS (Transport Layer Security) is the protocol that turns an ordinary network connection into a private, tamper-proof and authenticated one. SSL is its retired predecessor, but the name stuck.
+
+## TL;DR <Level of="beginner" />
+
+- TLS gives three guarantees: **confidentiality** (nobody can read), **integrity** (nobody can change), and **authentication** (you are talking to the real server).
+- "SSL" is the old name. Every SSL version is broken and disabled. When people say "SSL certificate" today, they mean a certificate used with TLS.
+- Use **TLS 1.3** (2018) everywhere you can and **TLS 1.2** only for older clients. TLS 1.0 and 1.1 were formally deprecated in 2021.
+- A TLS 1.3 handshake needs **one round trip** before data flows, half of what TLS 1.2 needs.
+- TLS usually runs in a **user-space library** (OpenSSL, BoringSSL, JSSE, Schannel), not in the kernel, although Linux can take over the encryption with **kTLS**.
+
+## Why it exists <Level of="beginner" />
+
+The internet was built without encryption. Anything sent over plain TCP, such as passwords, cookies or card numbers, can be read and changed by every router, Wi-Fi hotspot and ISP along the path. In 1995 Netscape created **SSL** so that people could shop online safely. The IETF took it over in 1999 and renamed it **TLS**.
+
+| Version | Year | Status | Notes |
+|---|---|---|---|
+| SSL 2.0 | 1995 | Prohibited (RFC 6176) | Serious design flaws, never use |
+| SSL 3.0 | 1996 | Prohibited (RFC 7568) | Killed by the POODLE attack in 2014 |
+| TLS 1.0 | 1999 | Deprecated (RFC 8996) | Vulnerable to BEAST, weak hashes |
+| TLS 1.1 | 2006 | Deprecated (RFC 8996) | Small fixes, quickly overtaken |
+| TLS 1.2 | 2008 | Allowed | Still widely used, safe only with modern cipher suites |
+| TLS 1.3 | 2018 | Recommended (RFC 8446) | Faster, simpler, removes all legacy crypto |
+
+## Mental model and architecture <Level of="beginner" />
+
+Think of TLS as two layers sitting between your application (HTTP, SMTP, a database protocol) and TCP:
+
+1. **The handshake protocol.** The client and server agree on a version and algorithms, the server proves who it is with a certificate, and both sides derive shared secret keys without ever sending them over the wire.
+2. **The record protocol.** Every byte of application data is cut into records (up to 16 KB), encrypted and authenticated with those keys, and sent over TCP.
+
+Three kinds of cryptography work together:
+
+- **Key exchange** (ECDHE, and now hybrid post-quantum ML-KEM) creates a shared secret over an open channel.
+- **Signatures and certificates** (RSA, ECDSA, Ed25519 with X.509 certificates) prove the server's identity. A **Certificate Authority (CA)** vouches for the server, and your OS or browser ships a list of trusted root CAs.
+- **Symmetric encryption** (AES-GCM, ChaCha20-Poly1305) protects the bulk data, because it is thousands of times faster than public-key crypto.
+
+## How it works, step by step <Level of="intermediate" />
+
+Click through the steps of a full TLS 1.3 connection to `https://example.com`, and switch the depth level to zoom from the big picture down to the machine.
+
+<StepDiagram
+  title="TCP + TLS 1.3 full handshake"
+  actors={['Client (browser)', 'Server (Nginx)']}
+  steps={[
+    {
+      from: 'Client (browser)', to: 'Server (Nginx)', label: 'TCP SYN',
+      levels: {
+        overview: <p>Before TLS can start, the client opens a TCP connection. This first round trip is plain TCP, not TLS.</p>,
+        protocol: <p>The client sends a TCP segment with the SYN flag, a random initial sequence number, and options such as MSS and window scaling.</p>,
+        os: <p>The application calls <code>socket()</code> and <code>connect()</code>. The kernel's TCP stack builds the segment, picks an ephemeral source port, and hands it to the NIC driver. The calling thread blocks or, with non-blocking sockets, waits on <code>epoll</code>.</p>,
+        hardware: <p>The NIC DMA-reads the frame from a ring buffer in RAM and puts it on the wire. Checksums are usually computed by the NIC (checksum offload).</p>,
+      },
+    },
+    {
+      from: 'Server (Nginx)', to: 'Client (browser)', label: 'TCP SYN-ACK',
+      levels: {
+        overview: <p>The server agrees to open the connection.</p>,
+        os: <p>The server kernel answers on its own, without waking Nginx. The half-open connection sits in the SYN queue; SYN cookies protect this queue during a SYN flood.</p>,
+      },
+    },
+    {
+      from: 'Client (browser)', to: 'Server (Nginx)', label: 'ACK + ClientHello',
+      levels: {
+        overview: <p>The TCP connection is open, and the client immediately starts TLS by saying hello: which TLS versions and algorithms it supports, and which site it wants.</p>,
+        protocol: <p>ClientHello carries: a 32-byte random, cipher suites (e.g. TLS_AES_128_GCM_SHA256), <code>supported_versions</code> (TLS 1.3 hides here for compatibility), <code>server_name</code> (SNI, so one IP can host many sites), ALPN (h2 or http/1.1), <code>supported_groups</code>, and a <code>key_share</code>: the client's ephemeral public key, guessed in advance so the handshake can finish in one round trip. Modern browsers send a hybrid X25519MLKEM768 share for post-quantum safety.</p>,
+        os: <p>The connection is now in the server's accept queue. Nginx's worker, sleeping in <code>epoll_wait()</code>, wakes up, calls <code>accept4()</code>, then <code>read()</code>s the ClientHello bytes and passes them into OpenSSL with <code>SSL_do_handshake()</code>.</p>,
+        hardware: <p>Generating the ephemeral key pair needs random numbers: the library asks the kernel through <code>getrandom()</code>, which is seeded from hardware sources such as RDRAND/RDSEED on x86 and interrupt timing.</p>,
+      },
+    },
+    {
+      from: 'Server (Nginx)', to: 'Client (browser)', label: 'ServerHello + {Certificate, Verify, Finished}',
+      note: 'everything after ServerHello is encrypted',
+      levels: {
+        overview: <p>The server picks the algorithms, sends its half of the key exchange, proves its identity with its certificate, and from here on everything is encrypted.</p>,
+        protocol: <p>ServerHello contains the server's key_share. Both sides now compute the same shared secret (ECDHE) and feed it into the HKDF key schedule to derive handshake keys. Encrypted under those keys the server sends EncryptedExtensions (ALPN result), Certificate (the chain up to, but not including, the root), CertificateVerify (a signature over the whole handshake transcript with the certificate's private key), and Finished (an HMAC over the transcript). In TLS 1.2 the certificate was sent in clear text.</p>,
+        os: <p>The CPU-heavy work happens here: one ECDHE computation and one signature (RSA-2048 signing costs roughly 1 ms of CPU, ECDSA P-256 a fraction of that). This is why TLS termination costs CPU, and why servers cache sessions. Nginx writes the reply with <code>writev()</code>; the kernel copies it into the socket send buffer.</p>,
+        hardware: <p>Big-number math for RSA and elliptic curves runs on the CPU's general integer units using hand-written assembly (OpenSSL has per-CPU code paths). Some large deployments offload this to hardware like Intel QAT cards.</p>,
+      },
+    },
+    {
+      from: 'Client (browser)', to: 'Server (Nginx)', label: '{Finished} + first HTTP request',
+      note: 'after 1 round trip',
+      levels: {
+        overview: <p>The client checks the certificate, confirms nobody tampered with the handshake, and sends its own Finished message together with the first encrypted HTTP request.</p>,
+        protocol: <p>The client validates the chain: signatures up to a trusted root, the hostname against the Subject Alternative Name, the validity dates, and revocation (OCSP stapling, CRLs, or browser-pushed lists like CRLite). It verifies CertificateVerify and the server's Finished, then derives the application traffic keys.</p>,
+        os: <p>Trust anchors come from the OS or the runtime: <code>/etc/ssl/certs</code> on Linux, the Windows certificate store, the macOS Keychain, Java's <code>cacerts</code>, or Mozilla's NSS list shipped inside Firefox.</p>,
+      },
+    },
+    {
+      from: 'Server (Nginx)', to: 'Client (browser)', label: 'Encrypted HTTP response',
+      note: 'TLS records with AEAD',
+      levels: {
+        overview: <p>From now on all data flows encrypted in both directions.</p>,
+        protocol: <p>Each TLS record is encrypted with an AEAD cipher such as AES-128-GCM: a per-record nonce (derived from a sequence number) guarantees each record is unique, and a 16-byte tag lets the receiver detect any change. Records are up to 16 KB of plaintext.</p>,
+        os: <p>Normally OpenSSL encrypts in user space, then calls <code>write()</code>, so data is copied between user and kernel memory. With <b>kTLS</b> (Linux 4.13+) the library hands the session keys to the kernel via <code>setsockopt(SOL_TLS)</code> and the kernel encrypts. This makes <code>sendfile()</code> zero-copy possible again for HTTPS, which Netflix uses to serve video.</p>,
+        hardware: <p>AES runs in dedicated CPU instructions (AES-NI on x86, ARMv8 Crypto Extensions), and GCM uses carry-less multiply (PCLMULQDQ). A single modern core encrypts several GB/s. Some NICs (e.g. NVIDIA ConnectX) can do the encryption inline with kTLS hardware offload.</p>,
+      },
+    },
+  ]}
+/>
+
+### TLS 1.2 vs TLS 1.3
+
+| | TLS 1.2 | TLS 1.3 |
+|---|---|---|
+| Handshake round trips | 2 RTT | 1 RTT (0-RTT on resumption) |
+| Key exchange | RSA or (EC)DHE | (EC)DHE only, so forward secrecy is mandatory |
+| Ciphers | Many, including CBC, RC4, 3DES | Only AEAD: AES-GCM, ChaCha20-Poly1305, AES-CCM |
+| Certificate | Sent in clear text | Encrypted |
+| Removed | | Compression, renegotiation, static RSA, SHA-1, custom DH groups |
+
+<Callout type="warning" title="0-RTT is replayable">
+TLS 1.3 lets a returning client send data in its very first packet (0-RTT). An attacker can capture and replay that data. Only allow 0-RTT for idempotent requests such as GET, which is why Nginx exposes the `$ssl_early_data` variable so the app can reject risky requests.
+</Callout>
+
+## Internals: system and OS level <Level of="expert" />
+
+**Where TLS lives.** TLS is not part of the TCP/IP stack in the kernel. It is a library linked into each program:
+
+| Platform / runtime | TLS implementation |
+|---|---|
+| Linux servers, Nginx, Apache, curl, Python, Node.js | OpenSSL (or forks: BoringSSL at Google, AWS-LC at Amazon, LibreSSL) |
+| Chrome, Android | BoringSSL |
+| Firefox | NSS |
+| Windows | Schannel |
+| macOS / iOS | Network.framework (built on BoringSSL) |
+| Java (Tomcat, Spring) | JSSE, or OpenSSL through Tomcat Native / FFM |
+| Go | `crypto/tls` (pure Go) |
+| Rust | rustls |
+
+**Session resumption.** A full handshake costs CPU and a round trip, so servers let clients resume. TLS 1.3 uses session tickets: the server encrypts the session state with a ticket key and gives it to the client. All servers behind a load balancer must share the ticket key and rotate it often, or resumption fails (and a stolen, never-rotated key breaks forward secrecy).
+
+**Kernel TLS (kTLS).** After the handshake completes in user space, the library can push the symmetric keys into the kernel. Encryption then happens in the kernel or on the NIC, enabling `sendfile()` and removing a memory copy. Supported in OpenSSL 3, Nginx (`ssl_conf_command Options KTLS`), and FreeBSD.
+
+**Randomness.** Every handshake needs unpredictable numbers. A broken random generator is catastrophic: in 2008 a Debian patch to OpenSSL left only 32,768 possible keys.
+
+**Hardware.** AES-NI and PCLMULQDQ make AES-GCM nearly free on servers. On devices without them, ChaCha20-Poly1305 is faster, which is why TLS lets the client state a preference.
+
+## In production <Level of="intermediate" />
+
+**Where to terminate TLS.** Three common topologies:
+
+1. **Termination at the edge.** The load balancer or CDN decrypts, and traffic to the backends is plain HTTP. Simple and fast, but traffic inside the network is unprotected.
+2. **Re-encryption.** The load balancer decrypts (so it can route on HTTP headers, Layer 7) and opens a new TLS connection to the backend. Common in regulated industries.
+3. **Passthrough.** A Layer 4 load balancer forwards encrypted bytes untouched, routing only on SNI. The backend holds the certificate.
+
+Inside microservice platforms, **mutual TLS (mTLS)** is common: both sides present certificates. Service meshes such as Istio and Linkerd issue short-lived certificates to every service automatically.
+
+**Nginx example**
+
+```nginx
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name example.com;
+
+    ssl_certificate     /etc/ssl/example.com/fullchain.pem;   # leaf + intermediates
+    ssl_certificate_key /etc/ssl/example.com/privkey.pem;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;          # let clients pick, they know their hardware
+    ssl_session_cache shared:SSL:10m;       # ~40,000 sessions shared by all workers
+    ssl_session_timeout 1d;
+
+    add_header Strict-Transport-Security "max-age=63072000" always;  # HSTS
+}
+```
+
+**Tomcat example**
+
+```xml
+<Connector port="8443" protocol="org.apache.coyote.http11.Http11NioProtocol"
+           SSLEnabled="true" maxThreads="200">
+  <SSLHostConfig protocols="TLSv1.2+TLSv1.3">
+    <Certificate certificateKeyFile="conf/privkey.pem"
+                 certificateFile="conf/cert.pem"
+                 certificateChainFile="conf/chain.pem" />
+  </SSLHostConfig>
+</Connector>
+```
+
+In many Java deployments Tomcat runs plain HTTP behind Nginx or a cloud load balancer that terminates TLS, and reads the original client details from the `X-Forwarded-For` and `X-Forwarded-Proto` headers via `RemoteIpValve`.
+
+<Callout type="production">
+What to monitor: certificate expiry dates on every endpoint (not just the main site), handshake error rates, the share of TLS 1.2 vs 1.3 clients, session resumption ratio, and CPU spent in crypto on terminating nodes.
+</Callout>
+
+## Flavors and vendors <Level of="intermediate" />
+
+- **Libraries:** OpenSSL is the default on Linux. Google forked it as BoringSSL after Heartbleed, Amazon maintains AWS-LC with FIPS validation, and rustls is a memory-safe alternative written in Rust.
+- **Certificate Authorities:** Let's Encrypt (free, automated through the ACME protocol, issues the majority of public certificates), DigiCert, Sectigo, GlobalSign, Google Trust Services.
+- **Managed certificates:** AWS Certificate Manager, Google Certificate Manager, Azure Key Vault, and Cloudflare issue and renew certificates automatically for their load balancers and CDNs.
+- **Internal PKI:** HashiCorp Vault, smallstep, AWS Private CA, and service meshes for mTLS.
+
+## Real-world problems and incidents <Level of="expert" />
+
+<Incident title="Heartbleed (CVE-2014-0160)" when="April 2014">
+A missing bounds check in OpenSSL's heartbeat extension let anyone read up to 64 KB of server memory per request, including private keys and passwords. Around half a million trusted HTTPS servers were affected. Lesson: memory-unsafe code in critical libraries is dangerous, and underfunded open source needs support. It led to BoringSSL, LibreSSL and the Core Infrastructure Initiative.
+</Incident>
+
+<Incident title="POODLE kills SSL 3.0" when="October 2014">
+Attackers could force a downgrade to SSL 3.0, then decrypt cookies through its CBC padding weakness. Lesson: supporting old versions "just in case" lets attackers pull everyone down to the weakest version. TLS 1.3 adds downgrade protection inside the ServerHello random.
+</Incident>
+
+<Incident title="Expired certificates take down major services" when="2018 to today">
+An expired certificate inside Ericsson's software knocked out O2's mobile data network in the UK for a day in December 2018. Microsoft Teams went down in February 2020 because an authentication certificate expired. Lesson: automate renewal and monitor expiry everywhere, including internal and embedded certificates.
+</Incident>
+
+<Incident title="Let's Encrypt old root expires" when="September 2021">
+The DST Root CA X3 root expired. Older devices (Android before 7.1, old OpenSSL 1.0.x, some IoT devices) that did not trust the newer ISRG Root X1 started failing to connect to millions of sites. Lesson: you control the server, but not the client's trust store.
+</Incident>
+
+<Incident title="Common day-to-day failures">
+Serving the leaf certificate without the intermediate chain (works in desktop browsers that cache intermediates, fails in curl and mobile apps); hostname not in the Subject Alternative Name; clock skew on clients; Java apps with an outdated `cacerts`; and TLS-inspecting corporate proxies breaking certificate pinning.
+</Incident>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Universal: every client, language and platform supports it',
+    'Strong, well-studied security, with formal analysis of TLS 1.3',
+    'TLS 1.3 adds almost no latency (1 RTT, or 0 RTT on resume)',
+    'Hardware acceleration makes encryption cost nearly free',
+    'Free automated certificates through Let\'s Encrypt and ACME',
+  ]}
+  cons={[
+    'Certificate management is operationally hard and causes outages',
+    'Trust relies on hundreds of CAs, and any one of them can misissue',
+    'Handshake CPU cost matters at very high connection rates',
+    'Encrypted traffic is harder to debug and inspect',
+    'Runs on TCP, so it inherits head-of-line blocking (fixed by QUIC)',
+  ]}
+/>
+
+## Alternatives and comparisons
+
+| Option | Layer | When to use it |
+|---|---|---|
+| **TLS over TCP** | Between app and transport | The default for HTTPS, APIs, databases, email |
+| **QUIC (HTTP/3)** | Over UDP, with TLS 1.3 built in | Mobile and lossy networks; no head-of-line blocking, 0-RTT, connection migration |
+| **DTLS** | Over UDP | Real-time media (WebRTC), VPNs, IoT |
+| **IPsec / WireGuard** | Network layer | Encrypting all traffic between networks or hosts, regardless of the app |
+| **SSH** | Application | Remote shells and tunnels, with key-based trust instead of CAs |
+| **Noise protocol framework** | Application | Custom protocols needing a small, simple design (WireGuard, WhatsApp) |
+
+## Market today and the future
+
+- **TLS 1.3 is the norm.** All major browsers and CDNs support it, and most HTTPS traffic uses it.
+- **Post-quantum is already here.** Chrome, Firefox, Safari and Cloudflare use the hybrid **X25519MLKEM768** key exchange by default, so a large share of web traffic is already protected against future quantum computers decrypting today's recordings ("harvest now, decrypt later"). Post-quantum signatures for certificates are the next, harder step.
+- **Certificates are getting much shorter lives.** The CA/Browser Forum decided that the maximum validity drops to 200 days from March 2026, 100 days from March 2027, and 47 days from March 2029. Manual renewal will stop being practical; automation through ACME is mandatory.
+- **Encrypted Client Hello (ECH)** hides the SNI, the last big piece of metadata that TLS leaks, and is rolling out in browsers and CDNs.
+- **Revocation is changing.** Let's Encrypt ended OCSP in 2025, and browsers rely on pushed revocation lists and short lifetimes instead.
+
+## References
+
+- [RFC 8446: TLS 1.3](https://www.rfc-editor.org/rfc/rfc8446)
+- [RFC 8996: Deprecating TLS 1.0 and 1.1](https://www.rfc-editor.org/rfc/rfc8996)
+- [The Illustrated TLS 1.3 Connection](https://tls13.xargs.org/): every byte explained
+- [Mozilla SSL Configuration Generator](https://ssl-config.mozilla.org/)
+- [Cloudflare Radar: post-quantum adoption](https://radar.cloudflare.com/post-quantum)
+- [DigiCert: TLS certificate lifetimes will reduce to 47 days](https://www.digicert.com/blog/tls-certificate-lifetimes-will-officially-reduce-to-47-days)
+- [Linux kernel TLS documentation](https://docs.kernel.org/networking/tls.html)
+- [heartbleed.com](https://heartbleed.com/)

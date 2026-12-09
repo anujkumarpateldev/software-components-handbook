@@ -1,0 +1,64 @@
+{/*
+  TOPIC TEMPLATE
+  Copy this file to content/topics/<topic-id>.mdx (the id from catalog.yaml).
+  Files starting with "_" are not published.
+  Every topic follows the same three pillars: Tech, Internals, Experience.
+  Keep each section; write "Not applicable" rather than deleting one.
+*/}
+
+# Topic name
+
+> One-sentence definition a beginner can repeat.
+
+## TL;DR <Level of="beginner" />
+
+Five bullet points a reader should remember even if they read nothing else.
+
+## Why it exists <Level of="beginner" />
+
+The problem it solves, what life looked like before it, and a short history.
+
+## Mental model and architecture <Level of="beginner" />
+
+The big picture: the main parts and how they fit together.
+
+## How it works, step by step <Level of="intermediate" />
+
+An interactive `<StepDiagram>` walking through the core flow. Each step offers
+depth levels: Big picture, Protocol, OS / Kernel, Hardware.
+
+## Internals: system and OS level <Level of="expert" />
+
+What actually happens in the process, the kernel, and on the hardware:
+system calls, memory, threads, CPU features, data structures.
+
+## In production <Level of="intermediate" />
+
+How it is deployed and run for real: common topologies, key settings that
+matter, capacity and performance numbers, monitoring signals.
+
+## Flavors and vendors <Level of="intermediate" />
+
+The different implementations and managed offerings from different companies,
+and how they differ.
+
+## Real-world problems and incidents <Level of="expert" />
+
+Actual outages, CVEs and common production failures, using `<Incident>`.
+What went wrong, why, and what was learned.
+
+## Advantages and disadvantages
+
+Use `<ProsCons pros={[...]} cons={[...]} />`.
+
+## Alternatives and comparisons
+
+A table comparing the main alternatives and when to pick each.
+
+## Market today and the future
+
+Who uses what today, trends, and what is coming next.
+
+## References
+
+Specs (RFCs), official docs, and the best talks and blog posts.
