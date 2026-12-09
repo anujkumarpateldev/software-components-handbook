@@ -63,8 +63,10 @@ categories:
       - id: nginx
         name: Nginx
         summary: Event-driven architecture, reverse proxy, load balancing, TLS termination.
-        status: planned
+        status: drafting
         wave: 1
+        minutes: 55
+        updated: 2026-12-09
       - id: tomcat
         name: Apache Tomcat
         summary: NIO connector threads, TLS handshakes, the request lifecycle, limits, and why Nginx sits in front.
