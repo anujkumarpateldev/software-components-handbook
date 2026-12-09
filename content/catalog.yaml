@@ -55,9 +55,11 @@ categories:
     topics:
       - id: load-balancers
         name: Load Balancers
-        summary: L4 vs L7 load balancing, algorithms, health checks, and products (Nginx, HAProxy, Envoy, AWS ELB).
-        status: planned
+        summary: Algorithms (round robin to power of two choices), health checks, draining, slow start, and products (Nginx, HAProxy, Envoy, AWS ELB).
+        status: drafting
         wave: 1
+        minutes: 45
+        updated: 2026-12-09
       - id: nginx
         name: Nginx
         summary: Event-driven architecture, reverse proxy, load balancing, TLS termination.
