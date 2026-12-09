@@ -1,0 +1,293 @@
+export const tagline = 'A load balancer decides which server handles each connection or request. That one decision, made millions of times per second, determines your latency, your capacity, and whether one bad server takes the whole system down.';
+
+## TL;DR <Level of="beginner" />
+
+- A load balancer sits in front of a **pool of servers** and spreads traffic across them, so you can add capacity and survive server failures.
+- It does three jobs: **pick a server** (the algorithm), **know which servers are healthy** (health checks), and **move traffic safely** when servers come and go (draining, slow start).
+- **Round robin** is simple but ignores how busy servers are. **Least connections / least requests** adapts to load. **Power of two random choices** gets most of the benefit with stale information and is the default in modern proxies like Envoy.
+- **Consistent hashing** sends the same key to the same server, which matters for caches and sticky state.
+- Most production outages involving load balancers are not about the algorithm but about **health checks, timeouts, retries and deploys**.
+
+## Why it exists <Level of="beginner" />
+
+One server has limits: CPU, memory, connections, and it will eventually fail or need a restart. The obvious answer is many servers, which creates new questions: which address do clients use, how is work divided, and what happens when one server dies in the middle of the day?
+
+Early web sites used **DNS round robin**: publish several IP addresses for one name. It is cheap but coarse, because clients and resolvers cache answers and keep sending traffic to dead servers. Dedicated **hardware load balancers** (F5, Citrix NetScaler) appeared in the late 1990s. Today load balancing is mostly **software**: proxies like Nginx, HAProxy and Envoy, cloud services like AWS ELB, and client libraries that balance inside the application.
+
+## Mental model and architecture <Level of="beginner" />
+
+Think of a supermarket with many checkout lanes and a person at the entrance pointing each customer to a lane:
+
+- **The algorithm** is how they choose: next lane in turn, shortest queue, or "loyalty card holders always go to lane 3" (hashing).
+- **Health checks** are glancing at each lane to see if the cashier is still there.
+- **Draining** is closing a lane: no new customers, but the ones in line are finished.
+- **Slow start** is giving a brand-new cashier fewer customers for the first few minutes.
+
+A load balancer always has:
+
+| Part | What it does |
+|---|---|
+| **Frontend / listener** | The address and port clients connect to (a virtual IP, or a DNS name) |
+| **Backend pool / target group** | The servers that can receive traffic, with weights |
+| **Algorithm** | Picks a backend for each new connection (L4) or request (L7) |
+| **Health checking** | Active probes and/or passive observation of real traffic |
+| **Policies** | Timeouts, retries, stickiness, rate limits, TLS, connection limits |
+
+Whether it balances **connections** (Layer 4) or **requests** (Layer 7) is covered in the Layer 4 vs Layer 7 topic; everything below applies to both, unless noted.
+
+## How it works, step by step <Level of="intermediate" />
+
+The life of one request through an L7 load balancer using "least requests":
+
+<StepDiagram
+  title="Picking a backend, failing, and retrying"
+  actors={['Client', 'Load balancer', 'Backend A', 'Backend B']}
+  steps={[
+    {
+      from: 'Client', to: 'Load balancer', label: 'GET /checkout',
+      levels: {
+        overview: <p>The client sends a request to the load balancer's address. It does not know which servers exist.</p>,
+        protocol: <p>An L7 balancer parses the request so it can apply route rules (path, host, headers) and pick the right backend pool.</p>,
+      },
+    },
+    {
+      from: 'Load balancer', to: 'Backend A', label: 'pick A (3 in flight vs 7 on B)',
+      levels: {
+        overview: <p>The balancer picks the backend with fewer requests in progress.</p>,
+        protocol: <p>With power of two choices, it samples two healthy backends at random and takes the less loaded one. It skips backends marked unhealthy or ejected, and respects weights.</p>,
+        os: <p>The "in flight" count is local to this balancer instance. With 10 balancer instances, each sees only its own share of traffic: this partial view is why algorithms must tolerate stale or incomplete information.</p>,
+      },
+    },
+    {
+      from: 'Backend A', to: 'Load balancer', label: '503 / connection reset',
+      note: 'passive health signal',
+      levels: {
+        overview: <p>Backend A fails the request.</p>,
+        protocol: <p>The balancer records the failure. After N consecutive errors, <b>outlier detection</b> ejects A from the pool for a while, without waiting for the next active health check.</p>,
+      },
+    },
+    {
+      from: 'Load balancer', to: 'Backend B', label: 'retry on B',
+      note: 'only if safe and within budget',
+      levels: {
+        overview: <p>The balancer retries the request on a different backend, so the client never sees the error.</p>,
+        protocol: <p>Retries are safe for idempotent requests (GET, PUT with the same body) or when the request never reached the app (connection refused). A <b>retry budget</b> (e.g. at most 20% extra requests) stops retries from multiplying load during an outage.</p>,
+      },
+    },
+    {
+      from: 'Backend B', to: 'Client', label: '200 OK (via balancer)',
+      levels: {
+        overview: <p>The response goes back through the balancer to the client.</p>,
+      },
+    },
+  ]}
+/>
+
+### The algorithms
+
+| Algorithm | How it picks | Good for | Watch out for |
+|---|---|---|---|
+| **Round robin** | Next backend in turn | Identical servers, uniform requests | Ignores slow servers and heavy requests |
+| **Weighted round robin** | Round robin, proportional to weights | Mixed instance sizes, canary at 5% | Weights are static guesses |
+| **Random** | Uniformly at random | Simple, stateless, many balancers | Bad tail latency at high load |
+| **Least connections / least requests** | Backend with fewest open connections or in-flight requests | Variable request cost, long requests | With stale info, everyone herds to the same "least loaded" server |
+| **Power of two choices (P2C)** | Sample 2 at random, take the less loaded | Many balancer instances, partial info | Almost no downside: Envoy's default for least request |
+| **Least response time / EWMA** | Backend with the best recent latency (often combined with P2C) | Heterogeneous or noisy backends | Can flap; needs smoothing |
+| **Hash (IP, header, cookie)** | `hash(key) mod N` | Simple affinity | Changing N remaps almost every key |
+| **Consistent hashing (ring, Maglev)** | Keys map to positions on a ring or lookup table | Caches, sharded state, L4 connection affinity | Uneven load for hot keys; use bounded loads |
+
+## Internals: system and OS level <Level of="expert" />
+
+**Health checking in detail.**
+- **Active checks:** the balancer calls `GET /health` or opens a TCP connection every few seconds. A backend is marked down after N failures and up after M successes (hysteresis prevents flapping).
+- **Passive checks / outlier detection:** watch real traffic. Envoy ejects a host after 5 consecutive 5xx responses by default, for an increasing amount of time, and never ejects more than a configured share of the pool.
+- **Fail open:** if every backend looks unhealthy, many balancers (AWS ALB, Envoy's panic threshold) send traffic to all of them anyway, on the theory that the health check is more likely broken than the whole fleet.
+- **Shallow vs deep health:** a health endpoint that checks the database will take the whole fleet out when the database blips. Keep health checks about *this process* (liveness) and use readiness to signal "do not send me traffic yet".
+
+**Connection draining.** When a backend is removed (deploy, scale-in), the balancer stops sending *new* requests but lets in-flight ones finish, up to a deregistration delay (AWS default: 300 seconds). For long-lived connections (WebSockets, gRPC streams), the server must also close them gracefully, e.g. with an HTTP/2 GOAWAY frame.
+
+**Slow start.** A new backend has cold caches, cold connection pools and, on the JVM, code that is not JIT-compiled yet. Least-connections algorithms send it a flood of traffic precisely because it has zero connections. Slow start ramps its weight up over a window (AWS ALB: 30 to 900 seconds; Envoy: `slow_start_config`).
+
+**Consistent hashing internals.** A **hash ring** places each backend at many points (virtual nodes) on a circle; a key goes to the next backend clockwise. Removing one of N backends moves only about 1/N of keys. Google's **Maglev** builds a fixed lookup table (e.g. 65,537 entries) so that each lookup is one array access, with near-perfect balance and minimal disruption, which is what an L4 balancer forwarding millions of packets per second needs. **Bounded-load** consistent hashing (used in HAProxy and Envoy) caps each backend at, say, 125% of average load and spills extra keys to the next backend, which protects against hot keys.
+
+**Where the state lives.** An L4 balancer keeps a connection table (5-tuple → backend) in kernel memory or BPF maps. An L7 balancer keeps per-backend connection pools, in-flight counters, latency averages and health state in each worker. In Nginx and Envoy, each worker or thread has its own view, which is another reason algorithms must work with partial information.
+
+## In Java <Level of="expert" />
+
+**Client-side load balancing.** Many Java services balance inside the client instead of (or in addition to) a central balancer:
+
+| Library | Default policy | Notes |
+|---|---|---|
+| **Spring Cloud LoadBalancer** | Round robin (random available) | Uses service discovery (Eureka, Consul, Kubernetes); replaced Netflix Ribbon, which is in maintenance |
+| **gRPC-Java** | `pick_first` (one connection to the first address that works) | Switch to `round_robin` or `weighted_round_robin`, or use xDS for Envoy-style policies |
+| **Apache Dubbo** | Weighted random | Also least active, consistent hash, shortest response |
+| **Finagle (Twitter)** | Power of two choices with peak EWMA | An early adopter of P2C + latency-aware balancing |
+
+With gRPC, remember the default: `pick_first` sends **all** traffic from one client to **one** backend. Behind a Kubernetes ClusterIP service it looks balanced only because many client pods each picked differently.
+
+**JVM warm-up makes slow start essential.** A fresh JVM runs code in the interpreter and C1 compiler first; full C2 optimization takes thousands of invocations. A new pod can have several times higher latency for its first minutes, and least-request balancers will overload it. Use balancer slow start, a warm-up endpoint that exercises hot paths before readiness turns green, or class data sharing / CRaC / ahead-of-time features in newer JDKs to shorten warm-up.
+
+**Graceful shutdown on Kubernetes.** The classic source of 502s during deploys:
+1. Kubernetes sends SIGTERM and, *in parallel*, removes the pod from endpoints. Balancers and kube-proxy learn about it a few seconds later.
+2. If the JVM stops accepting requests immediately, requests still routed to it fail.
+3. Fix: a `preStop` sleep of a few seconds so routing updates first, then Spring Boot's `server.shutdown=graceful` with `spring.lifecycle.timeout-per-shutdown-phase` to finish in-flight requests, and a `terminationGracePeriodSeconds` longer than both.
+
+**Adaptive concurrency.** Netflix's `concurrency-limits` library applies TCP-style congestion control (Vegas, Gradient) to the number of in-flight requests a Java server accepts, rejecting extra work quickly instead of queueing it. This works hand in hand with least-request balancing: a server that rejects fast looks "less loaded" for a moment, but balancers with outlier detection learn to avoid it.
+
+**Thread pools hide load.** A Tomcat server with 200 threads accepts 200 concurrent requests even if only 8 CPU cores do the work. "Least connections" then sees equal load everywhere while latency climbs. Latency-aware balancing (EWMA) or server-side concurrency limits expose the real capacity.
+
+## Advanced deep dives <Level of="expert" />
+
+<DeepDive title="Why 'least connections' herds, and why two random choices beat it" question="Least connections is obviously smarter than random. Why did Envoy, Finagle and Nginx move to picking two backends at random?">
+
+"Send each request to the least loaded server" is optimal **only if every balancer has perfect, instant knowledge** of every server's load. Real systems do not. Load information is **stale** (metrics refresh every second or so) and **partial** (each of many balancer instances only sees its own requests).
+
+With stale information, every balancer sees the same server as "least loaded" and sends it everything until the next refresh. That server's queue explodes, then everyone switches to the next one. This is **herding**, and it can be worse than choosing at random.
+
+**Power of two choices (P2C):** pick two servers at random and send the request to the less loaded of the two. Each balancer makes a slightly different choice, so they do not herd, but it still avoids the worst servers. Mitzenmacher's analysis shows the maximum queue length drops exponentially compared to random, from about log *n* / log log *n* to about log log *n*.
+
+**Simulation.** A simulation of 20 servers at 90% utilization (Poisson arrivals, exponential service times, 200,000 requests; [script in the repo](https://github.com/anujkumarpateldev/software-components-handbook/blob/main/scripts/sims/lb_policies.py)). p99 latency, in multiples of the average service time (lower is better). "Stale" means the load information is refreshed only every 2 service times:
+
+<CostBars unit="× service time" rows={[
+  { label: 'Random', value: 42.5, tone: 'bad' },
+  { label: 'Least connections, stale info', value: 37.1, tone: 'bad', note: 'herding' },
+  { label: 'Round robin', value: 22.8, tone: 'warn' },
+  { label: 'Power of two, stale info', value: 11.1, tone: 'good' },
+  { label: 'Power of two, fresh info', value: 9.4, tone: 'good' },
+  { label: 'Least connections, perfect info', value: 6.2, tone: 'good', note: 'not achievable in practice' },
+]} />
+
+With an average request time of 10 ms, that is the difference between a p99 of 371 ms and 111 ms, with the same servers. When the information gets older (refreshed every 5 service times), least connections degrades to a p99 of 82× while power of two only moves to 13.6×.
+
+<DiagramTabs tabs={[
+  {
+    label: '(a) Least loaded, stale',
+    content: (
+      <StepDiagram
+        title="(a) Every balancer picks the same 'least loaded' server"
+        actors={['Balancer 1', 'Balancer 2', 'Server A', 'Server B']}
+        steps={[
+          { from: 'Balancer 1', to: 'Server A', label: 'A looks idle (snapshot: 0)', levels: { overview: <p>The last metrics snapshot says Server A has 0 requests and B has 3. Balancer 1 sends to A.</p> } },
+          { from: 'Balancer 2', to: 'Server A', label: 'A looks idle (same snapshot)', levels: { overview: <p>Balancer 2 has the same snapshot and makes the same choice. So does every other balancer, for every request until the next refresh.</p> } },
+          { from: 'Server A', to: 'Balancer 1', label: 'queue of 40, latency spikes', note: 'B sits idle', levels: { overview: <p>A is flooded while B drains its queue and goes idle. At the next refresh, everyone stampedes to B instead. The system oscillates.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '(b) Power of two choices',
+    content: (
+      <StepDiagram
+        title="(b) Each balancer compares two random servers"
+        actors={['Balancer 1', 'Balancer 2', 'Server A', 'Server B']}
+        steps={[
+          { from: 'Balancer 1', to: 'Server A', label: 'samples {A, C} → A', levels: { overview: <p>Balancer 1 compares A and some other server C, and picks A.</p> } },
+          { from: 'Balancer 2', to: 'Server B', label: 'samples {B, D} → B', levels: { overview: <p>Balancer 2 compares a different random pair and picks B. Randomness spreads the decisions, while the comparison still avoids clearly overloaded servers.</p> } },
+          { from: 'Server B', to: 'Balancer 2', label: 'queues stay short and even', levels: { overview: <p>No server receives everyone's traffic at once, even though the information is just as stale as in (a).</p>, protocol: <p>Envoy's <code>LEAST_REQUEST</code> uses P2C by default (<code>choice_count: 2</code>). Nginx offers <code>random two least_conn</code>. Finagle combines P2C with peak EWMA latency.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+**Takeaways:**
+- Prefer **P2C least-request** (Envoy default, Nginx `random two least_conn`, AWS ALB "least outstanding requests") over plain least connections when you run more than one balancer instance.
+- Round robin is fine for uniform, short requests on identical servers. It degrades when request costs vary or one server slows down.
+- Algorithms cannot fix overload. At 100% utilization every policy fails; capacity and load shedding are separate problems.
+
+</DeepDive>
+
+## In production <Level of="intermediate" />
+
+- **Two tiers are normal:** a global or regional entry point (DNS/GSLB or anycast, then an L4 balancer) in front of L7 proxies, which balance requests to services. Inside a service mesh, every client-side proxy is a load balancer too.
+- **Timeouts and retries:** set a per-try timeout and an overall deadline, retry only idempotent requests, and use a retry budget. Retrying at every layer multiplies traffic: 3 layers × 3 tries = 27 requests for one click during an outage.
+- **Stickiness only when needed:** session affinity (cookies, IP hash) breaks even distribution and makes draining slow. Move session state to Redis or tokens instead, and keep affinity for caches (consistent hashing).
+- **Deploys:** combine readiness probes, connection draining, slow start and graceful shutdown. Most "the load balancer dropped requests" incidents are deploy-time races.
+- **Zone awareness:** balancing across availability zones costs cross-zone latency and data transfer fees; zone-aware routing keeps traffic local while it is healthy.
+
+<Callout type="production">
+What to monitor: requests and errors per backend (imbalance shows up here first), healthy host count, ejections by outlier detection, retry rate and retry budget exhaustion, p99 latency per backend, connection draining duration during deploys, and the balancer's own CPU and connection limits.
+</Callout>
+
+## Flavors and vendors <Level of="intermediate" />
+
+| Category | Products | Algorithms worth knowing |
+|---|---|---|
+| **Cloud** | AWS ALB / NLB / GWLB, Google Cloud Load Balancing, Azure Load Balancer / Application Gateway / Front Door | ALB: round robin, least outstanding requests, weighted random with anomaly mitigation |
+| **Software proxies** | Nginx, HAProxy, Envoy, Traefik, Caddy | Nginx: `least_conn`, `hash ... consistent`, `random two least_conn`; HAProxy: `leastconn`, `roundrobin`, bounded-load consistent hashing; Envoy: P2C least request, ring hash, Maglev |
+| **Kernel / L4** | IPVS, Katran, Cilium, Maglev (Google internal) | Consistent hashing for connection affinity |
+| **Hardware / enterprise** | F5 BIG-IP, Citrix NetScaler, A10 | Rich health monitors, iRules scripting |
+| **Client-side** | gRPC (xDS), Spring Cloud LoadBalancer, Finagle, Dubbo | `pick_first`, round robin, P2C + EWMA |
+| **Global** | AWS Route 53, Cloudflare Load Balancing, NS1, Akamai GTM | Geo, latency-based and failover DNS routing |
+
+## Real-world problems and incidents <Level of="expert" />
+
+<Incident title="AWS Elastic Load Balancing outage takes down Netflix" when="December 24, 2012">
+A maintenance process was accidentally run against production ELB state data in the US-East-1 region, deleting configuration for many load balancers. Affected balancers misrouted or dropped traffic for hours on Christmas Eve, and Netflix streaming was down for many users. Lesson: the load balancer is shared critical infrastructure. Netflix responded by investing in multi-region active-active traffic routing.
+</Incident>
+
+<Incident title="502s on every deploy (Kubernetes + JVM)">
+Pods receive SIGTERM and shut down while load balancers still route traffic to them for a few seconds, producing a burst of 502 and 503 errors on every rollout. Fix: `preStop` sleep, graceful shutdown, readiness gates and connection draining, as described in the Java section.
+</Incident>
+
+<Incident title="New instances melted by least connections">
+A Java service scales out during a traffic spike. The new instances have zero connections, so least-connections balancing sends them a large share of traffic immediately, while they are still JIT-compiling and filling caches. They time out, get ejected, come back, and the cycle repeats, so scale-out makes things worse. Fix: slow start and warm-up.
+</Incident>
+
+<Incident title="Deep health checks remove the whole fleet">
+A health endpoint that also checks the database returns 503 during a short database failover. Every instance fails its check at the same time and the balancer removes them all (or fails open in a panic). A two-second database blip becomes a site-wide outage. Fix: keep health checks local to the process, and handle dependency failures in the application.
+</Incident>
+
+<Incident title="Retry storms">
+A dependency slows down; clients, proxies and services all retry, each with 3 attempts, and the traffic multiplies until the struggling service cannot recover even after the original cause is gone. Fix: retry budgets, exponential backoff with jitter, retries at one layer only, and load shedding on the server.
+</Incident>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Horizontal scaling: add servers to add capacity',
+    'Survives server failures and enables zero-downtime deploys',
+    'One stable address in front of a changing fleet',
+    'Central place for TLS, health, retries and traffic shifting (canaries, blue-green)',
+    'Smart algorithms cut tail latency with the same hardware',
+  ]}
+  cons={[
+    'Another hop: extra latency and another thing that can fail',
+    'Central balancers become capacity and cost bottlenecks',
+    'Health checks, timeouts and retries are easy to misconfigure',
+    'Hides backend problems until they become widespread',
+    'Stateful features (stickiness) work against even distribution',
+  ]}
+/>
+
+## Alternatives and comparisons
+
+| Approach | How it balances | Best for | Weakness |
+|---|---|---|---|
+| **Central load balancer** (ALB, Nginx, HAProxy) | One tier between clients and servers | Public traffic, simple architectures | Extra hop, central capacity |
+| **DNS / GSLB** | Return different IPs per region, latency or health | Spreading users across regions | Caching makes failover slow; no per-request control |
+| **Anycast** | Same IP from many locations, BGP picks the nearest | CDNs, DNS, DDoS absorption | Coarse; needs your own network or a provider |
+| **Client-side balancing** | Clients know all backends and choose | Internal RPC (gRPC, Finagle, Spring Cloud) | Logic in every client and language |
+| **Service mesh** | A proxy next to every service balances requests | Large microservice estates | Resource cost and operational complexity |
+| **Queue-based (pull)** | Workers pull from a shared queue (Kafka, SQS) | Asynchronous work | Not for synchronous request/response |
+
+## Market today and the future
+
+- **Software won.** Hardware appliances are shrinking to niche and on-premise uses; cloud balancers and open-source proxies (Envoy, Nginx, HAProxy) dominate.
+- **Envoy and xDS as the common control plane.** Envoy's configuration API (xDS) is now also spoken by gRPC clients directly ("proxyless" service mesh), so the same policies apply to proxies and libraries.
+- **Smarter defaults.** P2C least request, outlier detection, slow start and anomaly mitigation (AWS ALB's weighted random with automatic target anomaly detection) are becoming defaults instead of advanced options.
+- **Kubernetes Gateway API** standardizes traffic splitting, header-based routing and backend policies across implementations.
+- **Load balancing for AI inference.** LLM requests vary hugely in cost (prompt and output length) and depend on GPU cache state, so new balancers route on queue depth and KV-cache locality instead of connection counts; the Kubernetes Gateway API Inference Extension is one example.
+
+## References
+
+- [Mitzenmacher: The Power of Two Choices in Randomized Load Balancing](https://www.eecs.harvard.edu/~michaelm/postscripts/mythesis.pdf)
+- [Envoy: load balancing overview](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/overview) and [outlier detection](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/outlier)
+- [Nginx: HTTP load balancing](https://nginx.org/en/docs/http/load_balancing.html)
+- [Maglev: A Fast and Reliable Software Network Load Balancer](https://research.google/pubs/maglev-a-fast-and-reliable-software-network-load-balancer/)
+- [AWS: Summary of the December 24, 2012 ELB event](https://aws.amazon.com/message/680587/)
+- [AWS ALB: routing algorithms and slow start](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-target-groups.html)
+- [gRPC: load balancing in gRPC](https://grpc.io/docs/guides/custom-load-balancing/)
+- [Netflix concurrency-limits](https://github.com/Netflix/concurrency-limits)
+- [Simulation script for the deep dive](https://github.com/anujkumarpateldev/software-components-handbook/blob/main/scripts/sims/lb_policies.py)
