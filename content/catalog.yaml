@@ -1,0 +1,69 @@
+# Topic catalog: the single source of truth for what the handbook covers.
+# The app reads this file to build navigation. Add a topic by appending it
+# under the right category. status: planned | drafting | published
+
+categories:
+  - id: networking-security
+    name: Networking & Security
+    description: How bytes move securely between machines, from sockets to certificates.
+    topics:
+      - id: ssl-tls
+        name: SSL / TLS
+        summary: Versions, the handshake, certificates, and where TLS lives (OS, libraries, app servers).
+        status: planned
+      - id: dns
+        name: DNS
+        summary: How names become addresses, resolvers, caching, and failure modes.
+        status: planned
+      - id: http
+        name: HTTP/1.1, HTTP/2 and HTTP/3
+        summary: The protocol evolution, multiplexing, and QUIC.
+        status: planned
+
+  - id: web-app-servers
+    name: Web & Application Servers
+    description: Software that accepts connections and runs your code.
+    topics:
+      - id: nginx
+        name: Nginx
+        summary: Event-driven architecture, reverse proxy, load balancing, TLS termination.
+        status: planned
+      - id: tomcat
+        name: Apache Tomcat
+        summary: Servlet container internals, connectors, thread pools, class loading.
+        status: planned
+
+  - id: caching-data
+    name: Caching & Data Stores
+    description: Where data lives and how it is served fast.
+    topics:
+      - id: redis
+        name: Redis
+        summary: Single-threaded event loop, data structures, persistence, replication, clustering.
+        status: planned
+
+  - id: messaging-streaming
+    name: Messaging & Streaming
+    description: Moving events between services reliably.
+    topics:
+      - id: kafka
+        name: Apache Kafka
+        summary: Commit log, partitions, replication, consumer groups, KRaft.
+        status: planned
+
+  - id: cloud-infrastructure
+    name: Cloud Infrastructure
+    description: The building blocks cloud providers rent you.
+    topics:
+      - id: aws-ec2
+        name: AWS EC2 (virtual machines)
+        summary: Hypervisors, Nitro, instance types, networking, storage.
+        status: planned
+      - id: aws-s3
+        name: AWS S3 (object storage)
+        summary: Object storage model, durability, consistency, storage classes.
+        status: planned
+      - id: cdn
+        name: CDN
+        summary: Edge caching, anycast, cache keys, invalidation.
+        status: planned
