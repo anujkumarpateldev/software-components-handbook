@@ -1,37 +1,59 @@
 # Topic catalog: the single source of truth for what the handbook covers.
 # The app reads this file to build navigation. Add a topic by appending it
-# under the right category. status: planned | drafting | published
+# under the right category.
+#   status: planned | drafting | published
+#   wave:   1 = initial set being written now, 2 = backlog
 
 categories:
-  - id: networking-security
-    name: Networking & Security
-    description: How bytes move securely between machines, from sockets to certificates.
+  - id: networking-fundamentals
+    name: Networking Fundamentals
+    description: How bytes move between machines, layer by layer.
     topics:
-      - id: ssl-tls
-        name: SSL / TLS
-        summary: Versions, the handshake, certificates, and where TLS lives (OS, libraries, app servers).
+      - id: l4-vs-l7
+        name: Layer 4 vs Layer 7 Protocols
+        summary: The OSI and TCP/IP models, TCP and UDP at L4, application protocols at L7, and why the difference matters for proxies and load balancers.
         status: planned
+        wave: 1
+      - id: http
+        name: HTTP (1.1, 2 and 3)
+        summary: Request/response model, connection reuse, multiplexing, HTTP/3 over QUIC.
+        status: planned
+        wave: 1
       - id: dns
         name: DNS
         summary: How names become addresses, resolvers, caching, and failure modes.
         status: planned
-      - id: http
-        name: HTTP/1.1, HTTP/2 and HTTP/3
-        summary: The protocol evolution, multiplexing, and QUIC.
-        status: planned
+        wave: 2
 
-  - id: web-app-servers
-    name: Web & Application Servers
-    description: Software that accepts connections and runs your code.
+  - id: security
+    name: Security
+    description: Encryption, identity and trust on the wire.
     topics:
+      - id: ssl-tls
+        name: SSL / TLS
+        summary: SSL vs TLS, versions, the handshake, certificates, and where TLS lives (OS, libraries, app servers).
+        status: planned
+        wave: 1
+
+  - id: traffic-servers
+    name: Web Servers, App Servers & Load Balancers
+    description: Software that accepts connections, routes traffic and runs your code.
+    topics:
+      - id: load-balancers
+        name: Load Balancers
+        summary: L4 vs L7 load balancing, algorithms, health checks, and products (Nginx, HAProxy, Envoy, AWS ELB).
+        status: planned
+        wave: 1
       - id: nginx
         name: Nginx
         summary: Event-driven architecture, reverse proxy, load balancing, TLS termination.
         status: planned
+        wave: 1
       - id: tomcat
         name: Apache Tomcat
         summary: Servlet container internals, connectors, thread pools, class loading.
         status: planned
+        wave: 1
 
   - id: caching-data
     name: Caching & Data Stores
@@ -39,8 +61,9 @@ categories:
     topics:
       - id: redis
         name: Redis
-        summary: Single-threaded event loop, data structures, persistence, replication, clustering.
+        summary: Event loop, data structures, persistence, replication, clustering.
         status: planned
+        wave: 2
 
   - id: messaging-streaming
     name: Messaging & Streaming
@@ -50,6 +73,7 @@ categories:
         name: Apache Kafka
         summary: Commit log, partitions, replication, consumer groups, KRaft.
         status: planned
+        wave: 2
 
   - id: cloud-infrastructure
     name: Cloud Infrastructure
@@ -59,11 +83,14 @@ categories:
         name: AWS EC2 (virtual machines)
         summary: Hypervisors, Nitro, instance types, networking, storage.
         status: planned
+        wave: 2
       - id: aws-s3
         name: AWS S3 (object storage)
         summary: Object storage model, durability, consistency, storage classes.
         status: planned
+        wave: 2
       - id: cdn
         name: CDN
         summary: Edge caching, anycast, cache keys, invalidation.
         status: planned
+        wave: 2
