@@ -1,0 +1,400 @@
+export const tagline = 'HTTP is the request/response language of the web and of most APIs. Its three major versions solve the same problem with very different machinery: text over many TCP connections, binary frames over one TCP connection, and independent streams over QUIC and UDP.';
+
+## TL;DR <Level of="beginner" />
+
+- **HTTP/1.1** (1997): text messages, one request at a time per TCP connection. Browsers open about 6 connections per host to work around it.
+- **HTTP/2** (2015): the same semantics (methods, headers, status codes) in **binary frames**, with many requests **multiplexed** over one TCP connection and compressed headers (HPACK).
+- **HTTP/3** (2022): HTTP/2's ideas on top of **QUIC**, a new encrypted transport over UDP. It removes TCP's head-of-line blocking, connects faster, and survives network changes.
+- The **semantics never changed**. A `GET /orders` with `Accept: application/json` means the same in all three versions; only the wire format and transport differ.
+- In 2025, Cloudflare saw **50%** of requests over HTTP/2, **29%** over HTTP/1.x and **21%** over HTTP/3. Inside data centers, HTTP/1.1 and HTTP/2 still dominate.
+
+## Why it exists <Level of="beginner" />
+
+Tim Berners-Lee created HTTP in 1991 to fetch hypertext documents: one line, `GET /page`, and the server sent back HTML and closed the connection. The web grew into pages with hundreds of resources and then into APIs between services, and each version of HTTP is a response to the performance limits of the one before.
+
+| Version | Year | Spec | Key change |
+|---|---|---|---|
+| HTTP/0.9 | 1991 | (informal) | One-line `GET`, HTML only, no headers |
+| HTTP/1.0 | 1996 | RFC 1945 | Headers, status codes, content types; one connection per request |
+| HTTP/1.1 | 1997 | RFC 2068 → 2616 → 9112 | Persistent connections, `Host` header (virtual hosting), chunked encoding, caching |
+| HTTP/2 | 2015 | RFC 7540 → 9113 | Binary framing, multiplexing, HPACK header compression (from Google's SPDY) |
+| HTTP/3 | 2022 | RFC 9114 (QUIC: RFC 9000) | QUIC over UDP, built-in TLS 1.3, no TCP head-of-line blocking (from Google's gQUIC) |
+
+In 2022 the IETF also split HTTP into **semantics** (RFC 9110, shared by every version), **caching** (RFC 9111) and one document per wire format (RFC 9112, 9113, 9114).
+
+## Mental model and architecture <Level of="beginner" />
+
+Think of HTTP as **a conversation of requests and responses**, and of each version as a different way of carrying that conversation:
+
+- **HTTP/1.1** is a phone call where you must wait for each answer before asking the next question. To ask six questions at once you make six calls.
+- **HTTP/2** is one call where both sides speak in labelled sentences ("answer to question 3: …"), so answers can interleave. But if the line crackles, everybody waits until the missing words are repeated.
+- **HTTP/3** is a set of independent text-message threads. A lost message delays only its own thread.
+
+Every request still has the same parts:
+
+```http
+GET /api/orders/42 HTTP/1.1
+Host: shop.example.com
+Accept: application/json
+Authorization: Bearer eyJhbGciOi...
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: private, max-age=60
+Content-Length: 87
+
+{"id":42,"status":"shipped", ...}
+```
+
+In HTTP/2 and HTTP/3 the same information travels as binary **HEADERS** and **DATA** frames, and the request line becomes pseudo-headers: `:method`, `:path`, `:scheme`, `:authority`.
+
+## How it works, step by step <Level of="intermediate" />
+
+Loading a page with 3 resources, with each version:
+
+<DiagramTabs tabs={[
+  {
+    label: 'HTTP/1.1',
+    content: (
+      <StepDiagram
+        title="HTTP/1.1: one request at a time per connection"
+        actors={['Browser', 'Server']}
+        steps={[
+          {
+            from: 'Browser', to: 'Server', label: 'TCP + TLS handshake (×6 connections)',
+            levels: {
+              overview: <p>To fetch resources in parallel, the browser opens up to 6 TCP connections to the same host, each with its own TLS handshake.</p>,
+              protocol: <p>HTTP/1.1 allows <b>pipelining</b> (sending several requests without waiting), but responses must come back in order and many proxies broke it, so browsers never enabled it. Parallelism comes only from more connections.</p>,
+              os: <p>Each connection is a kernel socket with its own send and receive buffers, congestion window (starting small with slow start), and TLS state. Six connections means six slow starts.</p>,
+            },
+          },
+          {
+            from: 'Browser', to: 'Server', label: 'GET /index.html',
+            levels: {
+              overview: <p>A plain-text request: method, path, version, then headers, then a blank line.</p>,
+              protocol: <p>Text parsing is simple but costly: the server scans for <code>\r\n</code> line endings, and headers like cookies are resent in full with every request, often 500 bytes to several KB.</p>,
+              os: <p>The server reads bytes into a buffer and parses them in user space. Tomcat, for example, uses a fixed header buffer (<code>maxHttpHeaderSize</code>, 8 KB by default).</p>,
+            },
+          },
+          {
+            from: 'Server', to: 'Browser', label: '200 OK + HTML',
+            note: 'connection is busy until done',
+            levels: {
+              overview: <p>The response comes back on the same connection. Nothing else can use this connection until it finishes.</p>,
+              protocol: <p>The end of the body is marked by <code>Content-Length</code>, or by <code>Transfer-Encoding: chunked</code> when the size is not known in advance. Getting these two wrong is the root of HTTP request smuggling.</p>,
+            },
+          },
+          {
+            from: 'Browser', to: 'Server', label: 'GET /app.js, /style.css (other connections)',
+            levels: {
+              overview: <p>Other resources use the other connections. With more than 6 resources, the rest wait in a queue in the browser.</p>,
+              protocol: <p>This limit created HTTP/1.1-era "optimizations": domain sharding, image sprites, and bundling all JavaScript into one file. Most of them hurt with HTTP/2.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: 'HTTP/2',
+    content: (
+      <StepDiagram
+        title="HTTP/2: many streams over one TCP connection"
+        actors={['Browser', 'Server']}
+        steps={[
+          {
+            from: 'Browser', to: 'Server', label: 'TCP + TLS (ALPN: h2) + preface',
+            levels: {
+              overview: <p>One connection per host. During the TLS handshake the client and server agree to speak HTTP/2 using ALPN.</p>,
+              protocol: <p>The client sends the connection preface <code>PRI * HTTP/2.0</code> and a <b>SETTINGS</b> frame (max concurrent streams, initial flow-control window, max frame size). Cleartext HTTP/2 (h2c) exists but browsers only support HTTP/2 over TLS.</p>,
+            },
+          },
+          {
+            from: 'Browser', to: 'Server', label: 'HEADERS stream 1, 3, 5',
+            note: 'three requests at once',
+            levels: {
+              overview: <p>The browser sends all three requests immediately, each on its own <b>stream</b>, without waiting.</p>,
+              protocol: <p>Client streams use odd IDs. Headers are compressed with <b>HPACK</b>: a static table of common headers plus a dynamic table both sides remember, so a repeated cookie costs a few bytes instead of hundreds.</p>,
+              os: <p>The server must keep per-connection state: the HPACK tables (4 KB each by default), per-stream state and flow-control windows. This state is what HTTP/2 denial-of-service attacks target.</p>,
+            },
+          },
+          {
+            from: 'Server', to: 'Browser', label: 'DATA frames for 1, 3, 5 interleaved',
+            levels: {
+              overview: <p>Responses come back as interleaved frames, so a slow response no longer blocks a fast one at the HTTP level.</p>,
+              protocol: <p>Each frame has a 9-byte header: length, type, flags and stream ID. Per-stream and per-connection <b>flow control</b> (WINDOW_UPDATE frames) stop a fast sender from overwhelming a slow reader.</p>,
+            },
+          },
+          {
+            from: 'Server', to: 'Browser', label: 'one TCP packet lost…',
+            note: 'all streams wait for the retransmit',
+            levels: {
+              overview: <p>If one TCP packet is lost, the kernel cannot deliver anything after it until it is retransmitted, even data for other streams. This is <b>TCP head-of-line blocking</b>.</p>,
+              protocol: <p>HTTP/2 fixed head-of-line blocking at the HTTP layer, but moved it down into TCP. On lossy mobile networks HTTP/2 can be slower than HTTP/1.1 with 6 connections.</p>,
+              os: <p>TCP guarantees an in-order byte stream. The receive queue holds out-of-order segments, but <code>read()</code> returns nothing past the gap.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: 'HTTP/3',
+    content: (
+      <StepDiagram
+        title="HTTP/3: independent streams over QUIC"
+        actors={['Browser', 'Server']}
+        steps={[
+          {
+            from: 'Browser', to: 'Server', label: 'QUIC Initial (TLS ClientHello inside)',
+            note: 'UDP port 443',
+            levels: {
+              overview: <p>There is no TCP handshake. The first UDP packet already carries the TLS 1.3 ClientHello, so transport and encryption are set up together in 1 round trip.</p>,
+              protocol: <p>The browser learns that the server supports HTTP/3 from an <code>Alt-Svc: h3=":443"</code> response header or an HTTPS DNS record, and usually races QUIC against TCP the first time.</p>,
+              os: <p>QUIC runs in <b>user space</b> (quiche, msquic, ngtcp2, Chrome's own stack), on top of plain UDP sockets. The kernel only sees UDP datagrams.</p>,
+            },
+          },
+          {
+            from: 'Server', to: 'Browser', label: 'Handshake + 1-RTT keys',
+            levels: {
+              overview: <p>The server completes the handshake. Almost everything in QUIC, including most packet headers, is encrypted.</p>,
+              protocol: <p>Connections are identified by <b>connection IDs</b>, not by IP and port. When the phone moves from Wi-Fi to 5G, the client keeps the same connection from a new address (connection migration).</p>,
+            },
+          },
+          {
+            from: 'Browser', to: 'Server', label: 'HEADERS on streams 0, 4, 8',
+            levels: {
+              overview: <p>Requests go out on independent QUIC streams.</p>,
+              protocol: <p>Headers use <b>QPACK</b> instead of HPACK, because HPACK assumes frames arrive in order, which QUIC no longer guarantees across streams.</p>,
+            },
+          },
+          {
+            from: 'Server', to: 'Browser', label: 'one packet lost on stream 4',
+            note: 'streams 0 and 8 keep flowing',
+            levels: {
+              overview: <p>A lost packet only delays the stream it belonged to. The other responses are delivered immediately.</p>,
+              protocol: <p>QUIC does loss detection and retransmission per packet number and reassembles each stream separately, so there is no shared in-order byte stream to block.</p>,
+              os: <p>The cost: user-space QUIC does work the kernel and NIC used to do for TCP (acks, pacing, encryption of every packet). Servers use UDP GSO/GRO and <code>sendmmsg()</code> to batch packets and keep CPU usage close to TCP+TLS.</p>,
+              hardware: <p>TCP benefits from decades of NIC offloads (segmentation, checksums, LRO). QUIC packets are encrypted per packet, so most offloads cannot help yet, apart from UDP segmentation offload.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+]} />
+
+## Internals: system and OS level <Level of="expert" />
+
+**Where each version lives:**
+
+| | HTTP/1.1 | HTTP/2 | HTTP/3 |
+|---|---|---|---|
+| Transport | TCP (kernel) | TCP (kernel) | QUIC (user space) over UDP (kernel) |
+| Encryption | Optional TLS (user space) | TLS in practice (user space) | TLS 1.3 built into QUIC, mandatory |
+| Message format | Text | Binary frames | Binary frames (on QUIC streams) |
+| Header compression | None | HPACK | QPACK |
+| Concurrency | One request per connection | Many streams per connection | Many independent streams per connection |
+| Head-of-line blocking | Per connection (HTTP) | In TCP | None between streams |
+| Connection setup before request | TCP 1 RTT + TLS 1–2 RTT | Same | 1 RTT, or 0 RTT on resumption |
+
+**Connection state on the server.** An HTTP/1.1 keep-alive connection costs a socket, buffers and parser state. An HTTP/2 connection adds HPACK tables, a stream table, flow-control windows and a priority tree, but it replaces about 6 HTTP/1.1 connections. A QUIC connection also keeps packet-number spaces, congestion control and retransmission state in user memory, which the kernel used to hold for TCP.
+
+**Flow control and big responses.** HTTP/2's default initial window is 65,535 bytes per stream. On a high-latency link, a stream can send at most one window per round trip unless the receiver grows the window, so large downloads over HTTP/2 can be slower than over a dedicated HTTP/1.1 connection if windows are left at defaults.
+
+**The event loop.** Servers like Nginx, Envoy and Netty serve thousands of connections per thread with `epoll` (Linux) or `kqueue` (BSD/macOS): one thread waits for "socket readable" events and parses whatever bytes arrived. Newer servers also use `io_uring` to submit reads and writes in batches.
+
+**QUIC in the kernel?** All production QUIC stacks run in user space today, which lets them ship fixes fast but costs CPU. Linux kernel QUIC support has been proposed, with the TLS handshake still done in user space, similar to kTLS.
+
+## In Java <Level of="expert" />
+
+**Servers.**
+
+| Server | HTTP/1.1 | HTTP/2 | HTTP/3 | Threading model |
+|---|---|---|---|---|
+| Apache Tomcat | NIO / NIO2 connectors | Yes, `Http2Protocol` upgrade on a connector | No | Thread per request (default pool of 200), NIO poller for idle connections |
+| Eclipse Jetty 12 | Yes | Yes | Yes (via the native quiche library) | Thread pool with adaptive execution |
+| Netty 4.2 (Spring WebFlux, gRPC-Java, Vert.x) | Yes | Yes | Yes, `netty-codec-http3` (graduated from incubator in 4.2.2) | Event loop, a few threads for all connections |
+| Undertow | Yes | Yes | No | XNIO I/O threads + worker pool |
+
+**Threads and HTTP/2.** In Tomcat, an idle keep-alive connection does not hold a thread: the NIO poller watches it. A request in progress does. With HTTP/2, every active stream gets a container thread, so one browser connection can occupy many threads. Tomcat limits this with `maxConcurrentStreams` (streams allowed per connection, 100 by default) and `maxConcurrentStreamExecution` (streams running at once, 20 by default). With **virtual threads** (Java 21, Tomcat 10.1+, Spring Boot `spring.threads.virtual.enabled=true`) blocking per-request code no longer ties up a platform thread, which removes most of the thread-pool sizing problem for HTTP/1.1 and HTTP/2 alike.
+
+**Memory per connection.** Expect several KB to tens of KB per connection for read and write buffers, the header buffer (`maxHttpHeaderSize`), and for HTTP/2 the HPACK tables and stream objects. Large cookies or JWTs fill the header buffer and produce `400 Bad Request` ("Request header is too large"), a common surprise after adding SSO.
+
+**Clients.**
+- `HttpURLConnection` (JDK 1.1): HTTP/1.1 only, blocking. Still used by old libraries.
+- `java.net.http.HttpClient` (JDK 11): HTTP/1.1 and HTTP/2 (negotiated with ALPN, defaults to HTTP/2), synchronous and async APIs. **JDK 26 adds HTTP/3** (JEP 517), opt-in with `HttpClient.Version.HTTP_3`.
+- Apache HttpClient 5 and OkHttp support HTTP/2; Reactor Netty (WebClient) uses Netty's codecs.
+
+```java
+HttpClient client = HttpClient.newBuilder()
+        .version(HttpClient.Version.HTTP_2)      // HTTP_3 on JDK 26+
+        .connectTimeout(Duration.ofSeconds(2))
+        .build();
+
+HttpResponse<String> res = client.send(
+        HttpRequest.newBuilder(URI.create("https://api.example.com/orders/42")).build(),
+        HttpResponse.BodyHandlers.ofString());
+System.out.println(res.version() + " " + res.statusCode());   // HTTP_2 200
+```
+
+**Limitations to know:**
+- Java servers parse HTTP in Java, allocating objects for headers and requests. Under very high request rates, GC and allocation show up in profiles; Netty reduces this with pooled off-heap `ByteBuf`s.
+- HTTP/3 on the server needs native code (quiche through JNI) in both Jetty and Netty, so you ship platform-specific binaries. Tomcat has no HTTP/3; put a proxy that speaks HTTP/3 (Nginx, Envoy, a CDN) in front.
+- Server push, which Tomcat and Jetty implemented for HTTP/2, is effectively dead: Chrome removed support in 2022.
+
+## Advanced deep dives <Level of="expert" />
+
+<DeepDive title="Head-of-line blocking at three layers, and why HTTP/3 needed a new transport" question="HTTP/2 was supposed to make everything faster. Why is it sometimes slower than HTTP/1.1 on mobile, and why did fixing that require replacing TCP?">
+
+**Head-of-line (HOL) blocking** means one slow or lost item holds up everything behind it in a queue. HTTP has moved this problem down the stack with each version:
+
+| Version | Where HOL blocking happens | Effect |
+|---|---|---|
+| HTTP/1.1 | **HTTP layer**: one request at a time per connection | A slow response blocks the next request on that connection. Workaround: 6 connections. |
+| HTTP/2 | **TCP layer**: one in-order byte stream for all streams | One lost packet stalls every stream on the connection until it is retransmitted. |
+| HTTP/3 | **None between streams**: QUIC orders data per stream | A lost packet only stalls the stream it carried. |
+
+With **no packet loss**, HTTP/2 wins clearly: one connection, one handshake, one warmed-up congestion window, compressed headers. With **1 to 2% packet loss**, common on mobile networks, HTTP/2's single connection is hurt twice: every loss stalls all streams, and TCP halves its one congestion window, while HTTP/1.1's six connections each lose only a sixth of the capacity. This is the main reason HTTP/3 exists.
+
+**Why not just fix TCP?** TCP lives in every operating system kernel and in billions of middleboxes (firewalls, NATs, load balancers) that inspect and sometimes rewrite TCP headers. Any change to TCP's behavior on the wire takes a decade to deploy and is often broken by middleboxes ("ossification"). QUIC avoids this by running over UDP, which middleboxes pass through, and by **encrypting almost all of its headers** so middleboxes cannot depend on them. New versions ship as application updates instead of kernel updates.
+
+**Connection setup cost.** Round trips before the first byte of the response, at 100 ms round-trip time:
+
+<CostBars unit="ms" rows={[
+  { label: 'HTTP/1.1 or 2 + TLS 1.2', value: 300, tone: 'bad', note: 'TCP 1 + TLS 2 RTT, then request' },
+  { label: 'HTTP/1.1 or 2 + TLS 1.3', value: 200, tone: 'warn', note: 'TCP 1 + TLS 1 RTT' },
+  { label: 'HTTP/3 (QUIC), new', value: 100, tone: 'good', note: 'transport + TLS in 1 RTT' },
+  { label: 'HTTP/3 with 0-RTT', value: 0, tone: 'good', note: 'request in the first packet' },
+]} />
+
+(These count only handshake round trips before the request can be sent; the request itself then takes one more round trip in every case.)
+
+<DiagramTabs tabs={[
+  {
+    label: '(a) HTTP/2 over TCP: loss',
+    content: (
+      <StepDiagram
+        title="(a) HTTP/2: one lost packet blocks all streams"
+        actors={['Server', 'Network', 'Client kernel', 'Browser']}
+        steps={[
+          { from: 'Server', to: 'Network', label: 'pkts: S1 | S3 | S5 | S1', levels: { overview: <p>The server sends frames for streams 1, 3 and 5 in TCP segments.</p> } },
+          { from: 'Network', to: 'Client kernel', label: 'S1 lost, S3 S5 arrive', note: 'out of order', levels: { overview: <p>The segment with stream 1's data is lost. Segments with stream 3 and 5 data arrive.</p> } },
+          { from: 'Client kernel', to: 'Browser', label: 'nothing delivered', note: 'waiting for the gap', levels: { overview: <p>TCP must deliver bytes in order, so the kernel holds streams 3 and 5's data until the missing segment arrives, about one round trip later.</p>, os: <p>The data sits in the socket's out-of-order queue. <code>read()</code> on the socket returns nothing even though bytes for other streams are in memory.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '(b) HTTP/3 over QUIC: loss',
+    content: (
+      <StepDiagram
+        title="(b) HTTP/3: only the affected stream waits"
+        actors={['Server', 'Network', 'QUIC stack', 'Browser']}
+        steps={[
+          { from: 'Server', to: 'Network', label: 'pkts: S0 | S4 | S8', levels: { overview: <p>The server sends QUIC packets carrying frames for streams 0, 4 and 8.</p> } },
+          { from: 'Network', to: 'QUIC stack', label: 'S0 lost, S4 S8 arrive', levels: { overview: <p>The packet for stream 0 is lost.</p> } },
+          { from: 'QUIC stack', to: 'Browser', label: 'deliver S4, S8 now', note: 'S0 retransmitted later', levels: { overview: <p>QUIC delivers streams 4 and 8 to the browser immediately. Only stream 0 waits for its retransmission.</p>, os: <p>Ordering is tracked per stream in user space, so the stack can hand complete stream data to the application as soon as it arrives.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+**Trade-offs of HTTP/3:**
+- More server CPU per byte than TCP+TLS, because QUIC runs in user space and cannot use most NIC offloads. Large deployments recover most of it with UDP GSO and batching.
+- A few percent of networks block or throttle UDP, so clients must fall back to TCP. Browsers race both.
+- L4 load balancers and firewalls must handle UDP flows and route by QUIC connection ID.
+- Inside a data center, with low latency and almost no loss, HTTP/3 brings little. Its gains are largest on mobile and long-distance links, which is why CDNs adopted it first.
+
+**In Java:** most Java services sit behind a load balancer or CDN that speaks HTTP/3 to clients and HTTP/1.1 or HTTP/2 to the JVM. That is usually the right design: you get HTTP/3's benefits on the lossy last mile without running native QUIC code in the JVM.
+
+</DeepDive>
+
+## In production <Level of="intermediate" />
+
+- **Edge vs inside.** Speak HTTP/2 and HTTP/3 to browsers and mobile apps at the edge (CDN or L7 load balancer). Between services, HTTP/1.1 with keep-alive or HTTP/2 (gRPC) is the norm.
+- **Keep-alive and timeouts.** Reuse connections; a new TLS connection per request is the most common self-inflicted latency problem. Make each hop's idle timeout longer than the hop in front of it (see the Layer 4 vs Layer 7 topic).
+- **Limit what clients can make you hold.** Cap header size, request body size, concurrent HTTP/2 streams and request rate per connection. Most HTTP/2 attacks abuse server-side state.
+- **Undo HTTP/1.1 hacks after upgrading.** Domain sharding defeats HTTP/2's single connection, and giant bundles defeat caching. Prefer fewer origins and reasonably split resources.
+- **Use the right caching headers.** `Cache-Control`, `ETag` and `Vary` decide how much traffic ever reaches your servers; they matter more than the protocol version.
+
+<Callout type="production">
+What to monitor: protocol mix (1.1 / 2 / 3), connection reuse ratio, requests per connection, time to first byte, 4xx for oversized headers, HTTP/2 stream resets (RST_STREAM) per connection, and for HTTP/3 the share of clients falling back to TCP.
+</Callout>
+
+## Flavors and vendors <Level of="intermediate" />
+
+- **Servers and proxies:** Nginx (HTTP/3 since 1.25), HAProxy (HTTP/3 since 2.6), Envoy, Caddy (HTTP/3 by default), LiteSpeed, Apache httpd (HTTP/2, no HTTP/3), Microsoft IIS/Kestrel, Java servers above.
+- **QUIC libraries:** Cloudflare quiche (Rust), Google's QUICHE (C++, used in Chrome), Microsoft msquic (C, used in Windows and .NET), ngtcp2 (C, used by curl), LiteSpeed lsquic, quic-go (Go).
+- **CDNs and cloud:** Cloudflare, Fastly, Akamai, AWS CloudFront and Google Cloud CDN all serve HTTP/3 to clients. Cloud L7 load balancers serve HTTP/2 and increasingly HTTP/3.
+- **Clients:** all major browsers support HTTP/3; curl (with ngtcp2 or quiche); OkHttp and `java.net.http` (JDK 26+) on the JVM.
+
+## Real-world problems and incidents <Level of="expert" />
+
+<Incident title="HTTP/2 Rapid Reset (CVE-2023-44487)" when="October 2023">
+Attackers opened HTTP/2 streams and cancelled them immediately with RST_STREAM, over and over. Cancelled streams did not count against the concurrent stream limit, but servers still did work for each one. Google saw a record 398 million requests per second; Cloudflare and AWS saw over 200 and 150 million. Almost every HTTP/2 implementation needed a patch, including Tomcat, Jetty, Netty and Nginx. Lesson: multiplexing makes per-request work cheap for the client and not for the server, so limits must cover the rate of stream creation, not only concurrency.
+</Incident>
+
+<Incident title="MadeYouReset (CVE-2025-8671)" when="August 2025">
+A follow-up to Rapid Reset: instead of resetting streams itself, the attacker sends frames that make the server reset them, bypassing the new client-reset limits. Tomcat, Netty, Jetty and others shipped fixes. Lesson: HTTP/2's state machine is complex, and DoS protection has to account for every path that creates or ends a stream.
+</Incident>
+
+<Incident title="HTTP request smuggling" when="2005, revived in 2019 and since">
+When a front-end proxy and a back-end server disagree about where a request ends (`Content-Length` vs `Transfer-Encoding: chunked`), an attacker can hide a second request inside the first and have it run with another user's session. PortSwigger research from 2019 onward found it across major CDNs and frameworks, and later in HTTP/2-to-HTTP/1.1 downgrades. Lesson: every hop that converts or re-parses HTTP must be strict about message length; prefer HTTP/2 end to end.
+</Incident>
+
+<Incident title="Header too large after adding SSO">
+A common production surprise: after adding single sign-on, large cookies or JWTs push request headers past the server or proxy limit (Tomcat 8 KB, Nginx default 4 to 8 KB buffers), and some users suddenly get `400` or `431` errors. Lesson: measure header sizes, keep tokens small, and align limits across every hop.
+</Incident>
+
+## Advantages and disadvantages
+
+Upgrading from **HTTP/1.1 to HTTP/2 and HTTP/3**:
+
+<ProsCons
+  pros={[
+    'One connection per origin: fewer handshakes and warmer congestion windows',
+    'Multiplexing removes the 6-connection limit and HTTP-level head-of-line blocking',
+    'Header compression saves a lot on cookie- and token-heavy APIs',
+    'HTTP/3: faster setup, no TCP head-of-line blocking, survives network changes',
+    'Same semantics, so applications rarely need changes',
+  ]}
+  cons={[
+    'Much more complex state machines, and a history of DoS vulnerabilities',
+    'HTTP/2 can be slower than HTTP/1.1 on lossy networks',
+    'HTTP/3 costs more CPU and some networks block UDP',
+    'Harder to debug: binary framing, and QUIC is encrypted end to end',
+    'Server push failed and was removed from browsers',
+  ]}
+/>
+
+## Alternatives and comparisons
+
+| Option | What it is | When to use it |
+|---|---|---|
+| **REST over HTTP/1.1 or 2** | Plain HTTP requests with JSON | Public APIs, simple service-to-service calls |
+| **gRPC** | RPC with Protobuf over HTTP/2 | Internal service-to-service calls, streaming, strict contracts |
+| **WebSockets** | Full-duplex messages after an HTTP upgrade | Chat, live dashboards, games in the browser |
+| **Server-Sent Events** | One-way event stream over a normal HTTP response | Server-to-browser notifications, LLM token streaming |
+| **WebTransport** | Bidirectional streams and datagrams over HTTP/3 | Low-latency media and games, the successor to WebSockets |
+| **Raw TCP / custom protocols** | Your own framing over TCP | Databases, message brokers (Kafka, Redis protocols), where HTTP overhead matters |
+
+## Market today and the future
+
+- **Share of traffic:** at Cloudflare in 2025, HTTP/2 carried 50% of requests, HTTP/1.x 29% (mostly bots, APIs and older clients) and HTTP/3 21%, with HTTP/2 and HTTP/3 both growing slightly.
+- **HTTP/3 is becoming default at the edge**: browsers, CDNs, Nginx, HAProxy, Caddy and now Java clients (JDK 26) support it. Inside data centers, adoption is slow because the benefits are small there.
+- **HTTPS DNS records** (SVCB/HTTPS, RFC 9460) let clients discover HTTP/3 and ECH support before connecting, skipping the first TCP connection.
+- **WebTransport** and **MASQUE** (proxying UDP and IP over HTTP/3, used by Apple iCloud Private Relay and Cloudflare WARP) build new protocols on top of HTTP/3.
+- **HTTP/2 hardening continues** after Rapid Reset and MadeYouReset; expect more limits and defaults to tighten in servers.
+
+## References
+
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110), [RFC 9112: HTTP/1.1](https://www.rfc-editor.org/rfc/rfc9112), [RFC 9113: HTTP/2](https://www.rfc-editor.org/rfc/rfc9113), [RFC 9114: HTTP/3](https://www.rfc-editor.org/rfc/rfc9114), [RFC 9000: QUIC](https://www.rfc-editor.org/rfc/rfc9000)
+- [Cloudflare Radar 2025 Year in Review](https://blog.cloudflare.com/radar-2025-year-in-review)
+- [JEP 517: HTTP/3 for the HTTP Client API (JDK 26)](https://openjdk.org/jeps/517)
+- [Netty 4.2.2: HTTP/3 graduates](https://netty.io/news/2025/06/05/4-2-2.html)
+- [Google Cloud: the HTTP/2 Rapid Reset attack](https://cloud.google.com/blog/products/identity-security/how-it-works-the-novel-http2-rapid-reset-ddos-attack)
+- [PortSwigger: HTTP request smuggling](https://portswigger.net/web-security/request-smuggling)
+- [Apache Tomcat HTTP/2 configuration](https://tomcat.apache.org/tomcat-11.0-doc/config/http2.html)
+- [HTTP/3 explained (Daniel Stenberg)](https://http3-explained.haxx.se/)
