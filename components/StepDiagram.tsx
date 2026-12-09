@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
 /**
  * Interactive step-through sequence diagram.
@@ -44,6 +44,23 @@ export default function StepDiagram({
 }) {
   const [current, setCurrent] = useState(0);
   const [level, setLevel] = useState<DepthLevel>('overview');
+  // Measured label boxes, so each label gets a solid background that hides lifelines behind it.
+  const labelRefs = useRef<(SVGTextElement | null)[]>([]);
+  const [boxes, setBoxes] = useState<({ x: number; y: number; w: number; h: number } | null)[]>([]);
+  const svgRef = useRef<SVGSVGElement>(null);
+  useLayoutEffect(() => {
+    const measure = () =>
+      setBoxes(labelRefs.current.map((t) => {
+        if (!t) return null;
+        const b = t.getBBox();
+        if (!b.width) return null; // hidden (e.g. inactive tab): measure again once shown
+        return { x: b.x - 4, y: b.y - 1, w: b.width + 8, h: b.height + 2 };
+      }));
+    measure();
+    const ro = new ResizeObserver(measure);
+    if (svgRef.current) ro.observe(svgRef.current);
+    return () => ro.disconnect();
+  }, [steps]);
 
   const width = 640;
   const colGap = width / actors.length;
@@ -59,7 +76,7 @@ export default function StepDiagram({
   return (
     <figure className="diagram">
       {title && <figcaption className="diagram-title">{title}</figcaption>}
-      <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={title ?? 'Sequence diagram'}>
+      <svg ref={svgRef} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={title ?? 'Sequence diagram'}>
         <defs>
           <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse">
             <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor" />
@@ -81,7 +98,8 @@ export default function StepDiagram({
           return (
             <g key={i} className={`msg msg-${state}`} onClick={() => setCurrent(i)} style={{ cursor: 'pointer' }}>
               <line x1={x1} y1={y} x2={x2 - dir * 4} y2={y} markerEnd="url(#arrow)" />
-              <text x={(x1 + x2) / 2} y={y - 7} textAnchor="middle" className="msg-label">
+              {boxes[i] && <rect x={boxes[i]!.x} y={boxes[i]!.y} width={boxes[i]!.w} height={boxes[i]!.h} rx={4} className="label-bg" />}
+              <text ref={(el) => { labelRefs.current[i] = el; }} x={(x1 + x2) / 2} y={y - 7} textAnchor="middle" className="msg-label">
                 {i + 1}. {s.label}
               </text>
               {s.note && (

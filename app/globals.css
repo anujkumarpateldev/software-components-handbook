@@ -192,10 +192,12 @@ a.card:hover { transform: translateY(-2px); box-shadow: 0 6px 0 var(--shadow); }
 .actor-label { font-size: 14px; font-weight: 800; fill: var(--fg); font-family: var(--font); }
 .lifeline { stroke: var(--line2); stroke-dasharray: 4 4; }
 .msg line { stroke: currentColor; stroke-width: 1.6; }
-.msg-label { font-size: 12.5px; fill: currentColor; font-family: var(--font); }
+.msg-label { font-size: 12.5px; fill: currentColor; font-family: var(--font); paint-order: stroke; stroke: var(--card); stroke-width: 5px; stroke-linejoin: round; }
+.msg-note { paint-order: stroke; stroke: var(--card); stroke-width: 4px; }
+.label-bg { fill: var(--card); }
 .msg-note { font-size: 11px; fill: var(--muted); font-style: italic; }
-.msg-todo { opacity: .3; }
-.msg-done { opacity: .65; }
+.msg-todo line { opacity: .3; } .msg-todo text { fill-opacity: .35; }
+.msg-done line { opacity: .65; } .msg-done text { fill-opacity: .7; }
 .msg-active { color: var(--accent); }
 .msg-active line { stroke-width: 2.6; }
 .msg-active .msg-label { font-weight: 800; }

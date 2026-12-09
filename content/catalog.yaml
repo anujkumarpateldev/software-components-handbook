@@ -16,8 +16,10 @@ categories:
       - id: l4-vs-l7
         name: Layer 4 vs Layer 7 Protocols
         summary: The OSI and TCP/IP models, TCP and UDP at L4, application protocols at L7, and why the difference matters for proxies and load balancers.
-        status: planned
+        status: drafting
         wave: 1
+        minutes: 40
+        updated: 2026-12-09
       - id: http
         name: HTTP (1.1, 2 and 3)
         summary: Request/response model, connection reuse, multiplexing, HTTP/3 over QUIC.
