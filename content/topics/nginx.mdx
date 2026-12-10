@@ -149,6 +149,10 @@ When one Tomcat dies, Nginx sees the connection error, retries the request on an
 
 ## How it works, step by step <Level of="intermediate" />
 
+The whole picture first. The **master** process only manages; the **workers** do all the work, one thread each, one per core. The kernel finishes TCP handshakes and keeps a ready list in `epoll`, so a worker only touches a connection when it has bytes to read or room to write. A request that needs Tomcat is sent over an already open upstream connection, and the worker serves other connections until the reply arrives. Use **Full size** to see it larger.
+
+<NginxAnatomy />
+
 Three views: a request **through Nginx to a Tomcat**, what one worker's **event loop** does, and how a **static file** is served.
 
 <DiagramTabs tabs={[
@@ -441,6 +445,10 @@ The difference is **what a waiting connection costs**. In a process-per-connecti
 ]} />
 
 With 10,000 connections Nginx's worker grew from 11.8 MB to 17.2 MB in total (0.54 KB each). The same 10,000 connections on that minimal Apache would need about 1.6 GB, and a real prefork server with `mod_php` uses several MB per process. Kernel socket buffers are extra for both and the same for both.
+
+The timeline below shows what that means for one worker over about a millisecond. Each lane is a **connection**, not a thread: there is only one thread. Compare it with the Tomcat timeline, where each lane is a thread and a thread is held while it waits.
+
+<NginxTimeline />
 
 <DiagramTabs tabs={[
   {
