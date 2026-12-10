@@ -101,7 +101,7 @@ function RoleCard({ role, highlight }: { role?: SystemMapProps['role']; highligh
 type Pt = [number, number];
 
 /** A path through right-angle waypoints, with rounded corners. */
-function ortho(pts: Pt[], r = 8) {
+export function ortho(pts: Pt[], r = 8) {
   let d = `M${pts[0][0]} ${pts[0][1]}`;
   for (let i = 1; i < pts.length - 1; i++) {
     const [px, py] = pts[i - 1], [x, y] = pts[i], [nx, ny] = pts[i + 1];
