@@ -1,0 +1,569 @@
+export const tagline = 'Redis is an in-memory data structure server: strings, hashes, lists, sets, sorted sets and streams that many applications share over the network, answered in microseconds by a single thread. It is the default cache, session store, rate limiter and leaderboard of the internet, and knowing what that one thread can and cannot do is the key to running it well.';
+
+## TL;DR <Level of="beginner" />
+
+- **Redis** keeps all data in RAM and serves it over TCP with a simple text protocol (RESP). One **main thread** runs every command one after another, so each command is atomic and needs no locks.
+- That thread is fast: we measured **160,000 GET/s on one core**, **666,000/s with pipelining**, about **6 µs per command**. Most time goes to system calls, not to the data structures.
+- The same design is its weakness: **one slow command stops everyone**. `KEYS *` over 1 million keys ran for **332 ms**, and another client's `PING` waited **317 ms**. Use `SCAN`, `UNLINK` and small values.
+- Data survives restarts through **RDB snapshots** (a forked child writes the file) and the **AOF log** (every write appended, fsynced once a second by default). Replication to replicas is **asynchronous**, so a failover can lose the last writes.
+- Since 2024 there are two lines: **Redis** (Redis Ltd., AGPLv3 again since Redis 8 in May 2025, now 8.12) and **Valkey** (Linux Foundation fork, 9.2), which AWS, Google Cloud and others now offer as the default managed engine.
+
+## Why it exists <Level of="beginner" />
+
+### The problem: databases are too slow for "hot" data
+
+A web page often needs dozens of small lookups: who is logged in, what is in the cart, how many requests this API key made in the last second, the top 10 products. Asking a relational database for each one costs a network round trip, a query plan, locks, and often a disk read, typically **0.5 to 5 ms** per query. Multiply by 30 lookups and by thousands of users, and the database becomes the bottleneck.
+
+The classic fix was **Memcached** (2003): a distributed in-memory cache of opaque strings. It is fast, but it only knows "get a blob" and "set a blob". To add an item to a list, you read the whole list, change it in your application, and write it back, racing with every other server doing the same.
+
+### Redis: data structures, not blobs
+
+Salvatore Sanfilippo (antirez) wrote Redis in 2009 to power a real-time web analytics product. His idea: keep **data structures** in memory and let clients run **operations on them** on the server: `LPUSH` onto a list, `ZINCRBY` a score in a sorted set, `INCR` a counter, `HSET` one field of a hash. Each operation is atomic because one thread runs them all. Nobody reads, modifies and writes back.
+
+### A short history
+
+| Year | Event |
+|---|---|
+| 2009 | First release by Salvatore Sanfilippo; sponsored by VMware from 2010, then Pivotal |
+| 2012 | Twitter, GitHub, Stack Overflow, Instagram and Pinterest run it at scale |
+| 2015 | Redis Labs (later **Redis Ltd.**) becomes the sponsor and builds Redis Enterprise |
+| 2015 | **Redis Cluster** (3.0): automatic sharding over 16,384 hash slots |
+| 2018 | **Streams** (5.0): an append-only log with consumer groups |
+| 2020 | **Redis 6**: ACLs, TLS, RESP3, optional I/O threads; antirez steps back from the project |
+| 2022 | **Redis 7**: Functions, listpack everywhere, multi-part AOF |
+| Mar 2024 | Redis 7.4 moves from BSD to dual **RSALv2 / SSPLv1**, which are not open source licenses |
+| Mar 2024 | The Linux Foundation launches **Valkey**, a BSD fork backed by AWS, Google, Oracle and others |
+| Late 2024 | antirez rejoins Redis |
+| May 2025 | **Redis 8** adds **AGPLv3** as an option, bundles JSON, time series, probabilistic types and vector sets |
+| Oct 2025 | **CVE-2025-49844 ("RediShell")**: a 13-year-old Lua bug, CVSS 10 |
+| Nov 2026 | **Valkey 9.2** (forkless snapshots, replication compression) and **Redis 8.12** |
+
+## Mental model and architecture <Level of="beginner" />
+
+<SystemMap variant="stack" highlight={['redis']} title="Redis in a real system" role={{
+  title: 'Redis in ShopNow',
+  points: [
+    'Caches product and order lookups for the Orders service with a TTL, so most reads never reach PostgreSQL',
+    "Holds user sessions and the API gateway's rate-limit counters, shared by every replica of every service",
+    'Runs as one primary and two replicas in different availability zones, with Sentinel or a managed service handling failover',
+  ],
+}} />
+
+Think of Redis as **a very fast librarian with one pair of hands**:
+
+- Every application server can talk to the librarian at the same time (thousands of connections).
+- The librarian handles **one request at a time**, from start to finish, but each takes only microseconds, so the queue moves very fast.
+- Because only one pair of hands touches the shelves, nobody ever sees a half-done change. "Add this book to that shelf and give me the count" is always correct.
+- If someone asks "list every book in the library" (`KEYS *`), everyone else waits until that is done.
+
+### The data model: keys pointing to typed values
+
+Everything is a **key** (a binary-safe string, like `user:42:cart`) that points to a **value** of one type:
+
+| Type | Think of it as | Typical commands | Typical use |
+|---|---|---|---|
+| **String** | bytes, or a number | `GET`, `SET ... EX 60`, `INCR` | Cache entries, counters, rate limits, flags |
+| **Hash** | a small map | `HSET`, `HGET`, `HINCRBY` | Objects (a user, a cart), sessions |
+| **List** | a linked list | `LPUSH`, `RPOP`, `BLMOVE` | Simple queues, recent activity |
+| **Set** | unique members | `SADD`, `SISMEMBER`, `SINTER` | Tags, "who liked this", deduplication |
+| **Sorted set** | members with scores, kept ordered | `ZADD`, `ZRANGE`, `ZINCRBY` | Leaderboards, priority queues, sliding-window rate limits |
+| **Stream** | an append-only log | `XADD`, `XREADGROUP`, `XACK` | Event log with consumer groups |
+| **Bitmap, HyperLogLog, geo** | special encodings | `SETBIT`, `PFADD`, `GEOSEARCH` | Daily active users, unique counts, "stores near me" |
+| **JSON, time series, vector set, Bloom filter** | in Redis 8, as modules before | `JSON.SET`, `TS.ADD`, `VADD`, `BF.ADD` | Documents, metrics, AI similarity search |
+
+Any key can have a **TTL** (`EXPIRE`); Redis deletes it when it expires. Since 7.4, single hash fields can expire too.
+
+### The parts of a deployment
+
+| Piece | What it does |
+|---|---|
+| **Primary** | Accepts writes and reads. One main thread per process. |
+| **Replicas** | Receive a stream of every write and serve reads. Asynchronous: they can be slightly behind. |
+| **Sentinel** | Separate processes that watch the primary, vote, and promote a replica on failure (without sharding). |
+| **Redis Cluster** | Shards keys over **16,384 hash slots** (`CRC16(key) mod 16384`) across several primaries, each with replicas; nodes gossip and fail over themselves. |
+| **Persistence** | **RDB** snapshot files and/or the **AOF** append-only log on local disk. |
+| **Clients** | Libraries that speak RESP: Lettuce, Jedis, Redisson (Java), redis-py, go-redis, ioredis, StackExchange.Redis. |
+
+## How it works, step by step <Level of="intermediate" />
+
+The whole picture first. Clients send commands over TCP. The kernel puts readable sockets on the **epoll** ready list; the **main thread** wakes, reads and parses commands, runs them against the **keyspace** (one big hash table), and writes replies. Writes are also appended to the **AOF** (fsynced by a background **bio thread**) and streamed to **replicas**. Snapshots are written by a **forked child**. Use **Full size** to see it larger.
+
+<RedisAnatomy />
+
+Three views: one command **through the event loop**, how a **write** reaches disk and replicas, and how a **cluster** routes a key.
+
+<DiagramTabs tabs={[
+  {
+    label: '1. One GET',
+    content: (
+      <StepDiagram
+        title="GET user:42 from a Spring Boot service"
+        actors={['App (Lettuce)', 'Kernel', 'Main thread', 'Keyspace']}
+        steps={[
+          {
+            from: 'App (Lettuce)', to: 'Kernel', label: '*2 $3 GET $7 user:42',
+            note: 'RESP over a pooled TCP connection',
+            levels: {
+              overview: <p>The client sends the command as a short RESP message on an already open connection. There is no handshake per command.</p>,
+              protocol: <p>RESP is a length-prefixed text protocol: <code>*2</code> means an array of two items, <code>$3</code> a 3-byte string. Clients can send many commands without waiting for replies (pipelining); replies come back in the same order.</p>,
+              os: <p>The bytes land in the socket's receive buffer, and the kernel adds the socket to Redis's epoll ready list.</p>,
+            },
+          },
+          {
+            from: 'Kernel', to: 'Main thread', label: 'epoll_wait returns: socket readable',
+            levels: {
+              overview: <p>The main thread wakes up with a list of sockets that have data, and handles them one by one.</p>,
+              os: <p>One <code>read()</code> pulls up to 16 KB of queries into the client's query buffer. With <code>io-threads</code> greater than 1, reading and parsing can be done by I/O threads, but commands still run on the main thread.</p>,
+            },
+          },
+          {
+            from: 'Main thread', to: 'Keyspace', label: 'look up user:42',
+            note: 'hash table, O(1)',
+            levels: {
+              overview: <p>The key is hashed and found in the main dictionary. The value is a hash type, so <code>HGETALL</code> would return its fields.</p>,
+              protocol: <p>If the key has a TTL and is past it, Redis deletes it now and answers as if it did not exist (lazy expiry). A background cycle also samples keys with TTLs to delete expired ones.</p>,
+              os: <p>The hash table grows by doubling. Rehashing is incremental: each command moves a few buckets, so there is never one long pause to resize millions of keys.</p>,
+              hardware: <p>Each lookup is a few dependent memory reads (bucket, entry, object, value). A cache miss to DRAM costs about 100 ns, so key lookups are cheap compared to the system calls around them.</p>,
+            },
+          },
+          {
+            from: 'Main thread', to: 'App (Lettuce)', label: 'reply via write()',
+            note: 'about 6 µs per command in total',
+            levels: {
+              overview: <p>The reply is appended to the client's output buffer and written to the socket before the thread sleeps again.</p>,
+              os: <p>Replies are written in <code>beforeSleep</code> without waiting for epoll, which saves a system call. Only if the socket buffer is full does Redis register for writability.</p>,
+              hardware: <p>We measured 160,000 GET/s on one core with 50 clients, so about 6 µs per command including the <code>read()</code> and <code>write()</code>. With 16 commands per <code>read()</code> (pipelining) it rose to 666,000/s.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '2. A write: AOF and replicas',
+    content: (
+      <StepDiagram
+        title="SET cart:7 ... with AOF and two replicas"
+        actors={['App', 'Main thread', 'AOF (bio thread)', 'Replica']}
+        steps={[
+          {
+            from: 'App', to: 'Main thread', label: 'SET cart:7 ... EX 3600',
+            levels: { overview: <p>The command runs and changes memory. From now on, every client sees the new value.</p> },
+          },
+          {
+            from: 'Main thread', to: 'AOF (bio thread)', label: 'append to AOF buffer, write() before sleeping',
+            note: 'fsync once a second (everysec)',
+            levels: {
+              overview: <p>The command is appended to the AOF in RESP form. With the default <code>appendfsync everysec</code>, a crash can lose about one second of writes.</p>,
+              os: <p><code>write()</code> only copies into the kernel page cache. <code>fsync()</code>, which waits for the disk, runs on a background bio thread once a second. With <code>always</code>, the main thread fsyncs before replying: we measured SET throughput dropping from 153,800 to 74,900 per second.</p>,
+            },
+          },
+          {
+            from: 'Main thread', to: 'Replica', label: 'same command on the replication stream',
+            note: 'asynchronous',
+            levels: {
+              overview: <p>The client already has its OK. The replica receives the write a moment later. If the primary dies in between, that write is lost on failover.</p>,
+              protocol: <p>Replicas track an offset in the stream. After a short disconnect they resume from the <code>repl-backlog</code> (1 MB by default); after a long one they need a full resync, which forks the primary to send a snapshot.</p>,
+            },
+          },
+          {
+            from: 'App', to: 'Main thread', label: 'optional: WAIT 1 100',
+            levels: { overview: <p><code>WAIT</code> blocks the client until N replicas acknowledged the write or the timeout passes. It reduces, but does not remove, the chance of losing a write on failover.</p> },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '3. Redis Cluster routing',
+    content: (
+      <StepDiagram
+        title="GET user:42 in a 3-shard Redis Cluster"
+        actors={['App', 'Shard A (0-5460)', 'Shard B (5461-10922)', 'Shard C (10923-16383)']}
+        steps={[
+          {
+            from: 'App', to: 'App', label: 'CRC16("user:42") mod 16384',
+            levels: {
+              overview: <p>The client computes the hash slot of the key and keeps a map of which shard owns which slots.</p>,
+              protocol: <p>Only the part in braces is hashed if present: <code>{'{user:42}'}:cart</code> and <code>{'{user:42}'}:profile</code> land in the same slot, so multi-key commands and transactions on them work.</p>,
+            },
+          },
+          {
+            from: 'App', to: 'Shard B (5461-10922)', label: 'GET user:42',
+            levels: { overview: <p>The client sends the command straight to the owner. There is no proxy in the middle.</p> },
+          },
+          {
+            from: 'Shard B (5461-10922)', to: 'App', label: '-MOVED 9813 shard-c:6379 (during resharding)',
+            levels: {
+              overview: <p>If the slot moved, the shard answers with a redirect and the client updates its slot map. During a migration, <code>-ASK</code> redirects one command without changing the map.</p>,
+              protocol: <p>Commands across slots on different shards fail with <code>CROSSSLOT</code>. Design keys so that data used together shares a hash tag.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+]} />
+
+## Internals: system and OS level <Level of="expert" />
+
+### Why one thread is enough (most of the time)
+
+1. **Memory is fast, the network is slow.** A key lookup is a few hundred nanoseconds; the `read()` and `write()` system calls around it cost several microseconds. More threads would mostly add locking.
+2. **No locks, no contention.** One thread owns the keyspace, so there are no mutexes, no cache-line bouncing between cores, and every command is atomic for free.
+3. **epoll** reports only ready sockets, so 10,000 idle connections cost nothing per loop turn.
+4. **Compact encodings.** Small hashes, sets and sorted sets are stored as a **listpack**: one contiguous byte array instead of pointers and nodes. In our test, 1 million 50-byte values cost **136 bytes per key** as separate string keys but **62 bytes per field** inside 10,000 small hashes.
+5. **Incremental everything.** Rehashing, active expiry and eviction work in small steps, so no single step takes long.
+
+### What runs where
+
+| Thread or process | Work | Touches the keyspace? |
+|---|---|---|
+| **Main thread** | All commands, Lua scripts and functions, expiry, eviction, replication stream | Yes, the only one |
+| **I/O threads** (`io-threads`, default 1) | Read and parse queries, write replies. Redis 8 reworked them: each client is pinned to one I/O thread | No |
+| **bio threads** (3) | `fsync` of the AOF, freeing large values (`UNLINK`, `FLUSHALL ASYNC`, `lazyfree-*`), closing files | No |
+| **Fork child** | `BGSAVE` (RDB), AOF rewrite, full sync to a new replica | A copy-on-write snapshot |
+
+With 2 I/O threads on 2 cores we measured GET throughput rising from **170,000 to 205,000/s**: a 20% gain for twice the CPU. The main thread is still the ceiling. Redis reports up to 112% more throughput with 8 I/O threads on a large machine, and Valkey 8 reports 1.2 million requests per second on AWS Graviton (`r7g`) after its own I/O thread redesign.
+
+### Memory: what a key really costs
+
+Every key carries overhead beyond its bytes: a dictionary entry, a `robj` header (type, encoding, LRU clock, refcount), an SDS string header for the key and the value, and jemalloc rounding to size classes. Small values are dominated by this overhead:
+
+<CostBars unit="bytes of RAM per 50-byte value (1 million values)" rows={[
+  { label: 'One string key per value (SET key:N ...)', value: 136.4, tone: 'warn', note: '130 MB total' },
+  { label: 'Fields in 10,000 small hashes (listpack)', value: 62.2, tone: 'good', note: '59 MB total' },
+]} />
+
+Listpacks stay compact only while small: by default up to 128 entries and 64-byte values per hash (`hash-max-listpack-entries`, `hash-max-listpack-value`). Beyond that Redis converts them to a real hash table, which is faster for large sizes but bigger. Valkey 8 saves another 16 bytes per key with a per-slot dictionary design.
+
+`maxmemory` limits the dataset; `maxmemory-policy` decides what happens at the limit. The default is **noeviction** (writes fail with an error). For a cache, use `allkeys-lru` or `allkeys-lfu`. Eviction runs on the main thread: GitLab measured throughput dropping from 25,000 to 5,000 calls per second during eviction bursts (see Incidents).
+
+### Persistence: fork and copy-on-write
+
+`BGSAVE` calls `fork()`. The child gets a copy of the page tables, not of the data: parent and child share all memory pages until one of them writes to a page, at which point the kernel copies that 4 KB page (**copy-on-write**). The child walks the keyspace and writes a compact RDB file.
+
+We measured on a 904 MB dataset:
+- `fork()` blocked the main thread for **11.6 ms** (copying page tables, about 12.8 ms per GB).
+- The child wrote a **179 MB** RDB file in about 10 seconds.
+- With writes going on, copy-on-write duplicated **65 MB** of pages.
+
+Write-heavy workloads can duplicate much more, up to the whole dataset, so leave memory headroom (commonly 30 to 50%). Disable **transparent huge pages**: with 2 MB pages, one small write copies 2 MB instead of 4 KB, and Redis warns about it at startup.
+
+### Where Redis can still block
+
+- **Slow commands**: `KEYS`, `SMEMBERS` or `HGETALL` on huge collections, `DEL` of a big value, `SORT`, long Lua scripts. Use `SCAN`, `SSCAN`, `HSCAN`, `UNLINK`, and keep collections bounded.
+- **`fork()` on large datasets**, especially without huge pages disabled or on some virtualized hosts.
+- **`appendfsync always`** on slow disks.
+- **Eviction storms** at `maxmemory` with many writes.
+- **Big replies to slow clients** fill output buffers; `client-output-buffer-limit` disconnects them before they exhaust memory.
+
+## In Java <Level of="expert" />
+
+### The clients
+
+| Client | Model | Connection use | Choose it when |
+|---|---|---|---|
+| **Lettuce** 7.x (7.8.0 in Spring Boot 4.2) | Netty, asynchronous; sync, async and reactive APIs | One connection shared by all threads; commands are pipelined automatically | Default in Spring Boot; reactive apps; Cluster and Sentinel; most services |
+| **Jedis** 8.x (8.0.2 in Spring Boot 4.2) | Blocking socket I/O | One connection per thread, borrowed from a pool (Apache Commons Pool 2) | Simple blocking code, virtual threads, explicit pipelines |
+| **Redisson** 4.x | Netty | Pools | Distributed objects: locks (`RLock`), semaphores, maps, rate limiters, local caches |
+
+Spring Data Redis (`spring-boot-starter-data-redis`) wraps both Lettuce and Jedis behind `RedisTemplate` and `StringRedisTemplate`, adds `@Cacheable` support through `RedisCacheManager`, and repositories.
+
+### Measured: how the client changes throughput
+
+Same Redis on one core, client JVM (Java 21) on two other cores, `GET` of 100-byte values ([code](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/redis/java)):
+
+<CostBars unit="GET/s" rows={[
+  { label: 'Jedis, 1 thread, pipeline of 100', value: 980720, tone: 'good', note: 'one read() serves 100 commands' },
+  { label: 'Lettuce async, 1 thread, 100 in flight', value: 183388, tone: 'good' },
+  { label: 'Jedis pool of 64, 64 threads', value: 125128, tone: 'good' },
+  { label: 'Lettuce sync, 64 threads, one shared connection', value: 113064, tone: 'good', note: 'auto-pipelined by Netty' },
+  { label: 'Jedis pool, default max 8, 64 threads', value: 107006, tone: 'warn', note: 'threads wait for a connection' },
+  { label: 'Jedis, 1 thread, one command per round trip', value: 29384, tone: 'warn', note: '34 µs round trip' },
+  { label: 'Lettuce sync, 1 thread', value: 15426, tone: 'bad', note: 'hand-off to the Netty thread and back' },
+]} />
+
+What this shows:
+- **Round trips dominate.** One thread waiting for each reply is limited to about 30,000 commands per second over loopback, and to a few thousand over a real network (0.2 to 1 ms round trips). Pipelining or many concurrent requests is the only way up.
+- **Lettuce shares one connection safely.** 64 threads on a single connection reached 113,000/s because Netty writes their commands back to back. There is no pool to size.
+- **Lettuce's synchronous API pays for the hand-off.** A single thread calling `sync().get()` crosses to a Netty event-loop thread and back for every command, which halved throughput compared to Jedis in this test.
+- **Size the Jedis pool.** The default `maxTotal` is 8. With 64 threads, the rest waited for a connection.
+
+### Memory and threads in the JVM
+
+- **Lettuce** reads and writes through Netty `ByteBuf`s from a pooled **direct (off-heap)** allocator. Large replies (`HGETALL` on a big hash) are decoded into heap objects; watch both heap and `-XX:MaxDirectMemorySize`.
+- **Jedis** uses heap byte arrays per connection (8 KB input and output buffers by default). 100 pooled connections are about 1.6 MB plus socket buffers.
+- **Serialization** is usually the biggest CPU cost in Java, not Redis. Spring's default `JdkSerializationRedisSerializer` produces large binary blobs tied to class versions and is a deserialization risk. Prefer `StringRedisSerializer` for keys and JSON (`GenericJacksonJsonRedisSerializer`) or a compact binary format for values.
+- **Virtual threads**: blocking Jedis calls work well on virtual threads, especially since JDK 24 stopped pinning carrier threads in `synchronized` blocks (JEP 491). The pool size still caps concurrency.
+- **Timeouts**: set a command timeout (Lettuce default 60 s is far too long for a cache). A cache call that takes longer than the database it protects should fail fast and fall back.
+
+```java
+@Bean
+LettuceClientConfigurationBuilderCustomizer redisTimeouts() {
+    return b -> b.commandTimeout(Duration.ofMillis(200))
+                 .clientOptions(ClientOptions.builder()
+                     .socketOptions(SocketOptions.builder().connectTimeout(Duration.ofMillis(500)).build())
+                     .timeoutOptions(TimeoutOptions.enabled())
+                     .build());
+}
+
+@Cacheable(cacheNames = "products", key = "#id")   // RedisCacheManager with a TTL
+public Product product(long id) { return repository.findById(id).orElseThrow(); }
+```
+
+```properties
+spring.data.redis.host=redis
+spring.cache.redis.time-to-live=10m
+spring.data.redis.lettuce.pool.enabled=false   # one shared connection is usually enough
+```
+
+### Java gotchas
+
+- `@Cacheable` without a TTL caches forever; set `spring.cache.redis.time-to-live`.
+- `RedisTemplate.keys("*")` sends `KEYS`, which blocks Redis. Use `scan()`.
+- Transactions (`MULTI`/`EXEC`) through `RedisTemplate` need `SessionCallback` to stay on one connection.
+- In a cluster, multi-key operations need keys in the same slot; use hash tags.
+
+## Advanced deep dives <Level of="expert" />
+
+<DeepDive title="Why is single-threaded Redis so fast, and what does pipelining change?" question="One thread, one core, yet 160,000 commands per second. Where does the time go, and why does pipelining make it four times faster?">
+
+A `GET` does almost no work on the data: hash the key, follow a few pointers, copy the value. The expensive part is the **conversation**: one `epoll_wait`, one `read()`, parsing, one `write()`, all crossing between user space and the kernel. Pipelining sends many commands in one packet, so one `read()` returns many commands and one `write()` sends many replies.
+
+<CostBars unit="GET/s on one core (Redis 7.0.15, 100-byte values)" rows={[
+  { label: '50 clients, 16 commands per pipeline', value: 666222, tone: 'good', note: 'server CPU 98%' },
+  { label: '2 I/O threads, 100 clients (2 cores)', value: 205086, tone: 'good', note: 'server CPU 192%' },
+  { label: '50 clients, no pipelining', value: 159949, tone: 'good', note: 'server CPU 96%, ≈ 6 µs per command' },
+  { label: 'One client, no pipelining', value: 26918, tone: 'warn', note: 'server CPU 47%: waiting for the client' },
+]} />
+
+<DiagramTabs tabs={[
+  {
+    label: '(a) One command per round trip',
+    content: (
+      <StepDiagram
+        title="(a) Without pipelining: two system calls per command"
+        actors={['Client', 'Kernel', 'Redis main thread']}
+        steps={[
+          { from: 'Client', to: 'Kernel', label: 'GET k1', levels: { overview: <p>The client sends one command and waits.</p> } },
+          { from: 'Kernel', to: 'Redis main thread', label: 'epoll_wait, read()', note: 'one command per read', levels: { overview: <p>Redis wakes, reads 30 bytes, runs one command.</p>, os: <p>Each system call crosses into the kernel and back, costing roughly 1 to 2 µs on this virtual machine, more with kernel mitigations for CPU side-channel attacks.</p> } },
+          { from: 'Redis main thread', to: 'Client', label: 'write() reply', levels: { overview: <p>Only after this reply does the client send the next command. With one client, Redis spent half its time idle waiting for it: 26,918 GET/s.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '(b) Pipelined',
+    content: (
+      <StepDiagram
+        title="(b) With pipelining: one read and one write for many commands"
+        actors={['Client', 'Kernel', 'Redis main thread']}
+        steps={[
+          { from: 'Client', to: 'Kernel', label: 'GET k1 ... GET k16 (one packet)', levels: { overview: <p>The client sends 16 commands without waiting.</p> } },
+          { from: 'Kernel', to: 'Redis main thread', label: 'one read(), 16 commands', levels: { overview: <p>The system call cost is shared by 16 commands.</p>, hardware: <p>The parser and the hash table stay hot in the CPU caches across consecutive commands.</p> } },
+          { from: 'Redis main thread', to: 'Client', label: 'one write(), 16 replies', note: '666,000 GET/s', levels: { overview: <p>Four times the throughput on the same core. The Java test with batches of 100 reached 980,000 GET/s.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+**What it means in production:**
+- Batch with pipelines, `MGET`/`MSET`, or a client that pipelines automatically (Lettuce). Do not open more connections to go faster.
+- One Redis process uses about one core. For more throughput, add I/O threads (a modest gain) or **shard**: Redis Cluster runs one process per core or per node.
+- Network round trips, not Redis, usually set your latency: 30 sequential cache calls at 0.5 ms each are 15 ms.
+
+</DeepDive>
+
+<DeepDive title="One slow command freezes everyone: KEYS, DEL and big keys" question="Redis CPU is at 10%, yet every service sees 300 ms timeouts for a moment, several times an hour. Nothing is wrong with the network. What is going on?">
+
+Because one thread runs everything, a command's duration is added to the wait of **every** client. A command that is harmless on a laptop with 100 keys becomes an outage at 1 million keys.
+
+<RedisTimeline />
+
+<CostBars unit="ms on the main thread (1M keys, one core)" rows={[
+  { label: 'DEL of a hash with 2M fields', value: 401.6, tone: 'bad', note: 'freed on the main thread' },
+  { label: 'KEYS * over 1M keys', value: 332.5, tone: 'bad', note: "another client's PING waited 317 ms" },
+  { label: 'fork() for BGSAVE, 904 MB dataset', value: 11.6, tone: 'warn' },
+  { label: 'UNLINK of the same hash', value: 6.1, tone: 'good', note: 'memory freed by a bio thread' },
+  { label: 'SCAN 0 COUNT 1000 (one step)', value: 5.2, tone: 'good', note: 'measured at the client, includes transfer' },
+]} />
+
+**How to find and avoid it:**
+- `SLOWLOG GET` lists commands slower than `slowlog-log-slower-than` (10 ms by default); `LATENCY DOCTOR` explains spikes.
+- `redis-cli --bigkeys` and `--memkeys` find large values. Keep collections bounded (cap lists with `LTRIM`, use several keys).
+- Rename or block dangerous commands with ACLs: `-keys -flushall -flushdb -debug`.
+- Use `UNLINK` instead of `DEL`, and set `lazyfree-lazy-user-del yes` so `DEL` behaves like `UNLINK`.
+- Keep Lua scripts and functions short; they run atomically, which means everyone else waits.
+
+</DeepDive>
+
+<DeepDive title="How durable is a write? RDB, AOF, fsync and replication" question="Your service wrote an order to Redis, got OK, and Redis crashed a moment later. Is the order still there after restart or failover?">
+
+It depends on four settings, and in the default configuration of most deployments the honest answer is: **probably, but not guaranteed**.
+
+<CostBars unit="SET/s on one core (Redis 7.0.15, 50 clients)" rows={[
+  { label: 'No AOF (RDB snapshots only)', value: 153799, tone: 'good', note: 'lose everything since the last snapshot' },
+  { label: 'AOF, appendfsync everysec', value: 124906, tone: 'good', note: 'lose up to about 1 second' },
+  { label: 'AOF, appendfsync always', value: 74944, tone: 'warn', note: 'fsync before every reply; on this VM disk' },
+]} />
+
+| Situation | What survives |
+|---|---|
+| Process crash, AOF `everysec` | Everything except roughly the last second |
+| Process crash, RDB only (`save 3600 1 300 100 60 10000`) | Data as of the last snapshot: up to minutes lost |
+| Machine loss, failover to a replica | Everything the replica had received; replication is asynchronous, so recent writes can be lost even with AOF `always` |
+| Failover with `WAIT 1 100` before replying OK | Much less loss, still not a consensus guarantee |
+
+The fsync numbers above are from a cloud VM's virtual disk; on local NVMe `always` costs less, on network storage much more. Managed services such as Amazon MemoryDB add a durable multi-zone transaction log so an acknowledged write survives failover, at the cost of higher write latency.
+
+**What it means in production:** treat plain Redis as a **cache or a fast secondary store**. If losing the last second of writes is unacceptable (payments, orders), the system of record should be a database, or use a service with a durable log.
+
+</DeepDive>
+
+<DeepDive title="Distributed locks on Redis: when is SET NX safe?" question="Two instances of a scheduled job must never run at the same time. Is a Redis lock enough?">
+
+The basic lock is one atomic command: `SET lock:job <random-token> NX PX 30000`. Only one client succeeds; the key expires if the holder dies. Release it only if you still own it, with a script that compares the token before deleting.
+
+The problem is **time**. If the holder pauses longer than the TTL (a long GC pause, a VM freeze, a network partition), the lock expires, another client takes it, and both believe they hold it. **Redlock** (locking a majority of independent Redis nodes) does not fix this; Martin Kleppmann's 2016 analysis showed it still depends on bounded pauses and clocks.
+
+- For **efficiency** (avoid doing the same work twice), a single Redis lock with a TTL is fine. Redisson's `RLock` adds a watchdog that extends the TTL (30 s by default) while the JVM is alive.
+- For **correctness** (never two writers), the protected resource must reject stale holders with a **fencing token**: a number that increases with every lock grant, checked by the database on write. Or use a system built on consensus (etcd, ZooKeeper, database row locks).
+
+</DeepDive>
+
+## In production <Level of="intermediate" />
+
+### Topologies
+
+| Topology | Use it for | Watch out |
+|---|---|---|
+| **Single instance** | Development, caches you can rebuild | No failover; a restart empties the cache unless persisted |
+| **Primary + replicas + Sentinel** (3 Sentinels) | Datasets that fit one machine, high availability | Clients must be Sentinel-aware; asynchronous replication loses recent writes on failover |
+| **Redis Cluster** (at least 3 primaries, each with a replica) | More memory or throughput than one process | Multi-key commands only within a slot; clients must handle `MOVED`/`ASK` |
+| **Managed** (ElastiCache, MemoryDB, Memorystore, Azure Managed Redis, Redis Cloud) | Most teams | Engine version, eviction and failover behavior are partly the provider's choice |
+
+### Settings that matter
+
+| Setting | Default | Recommendation |
+|---|---|---|
+| `maxmemory` | 0 (no limit) | Set it, leaving 30 to 50% of RAM for fork copy-on-write, buffers and fragmentation |
+| `maxmemory-policy` | `noeviction` | `allkeys-lru` or `allkeys-lfu` for caches; `noeviction` for data you cannot lose |
+| `appendonly` / `appendfsync` | `no` / `everysec` | `yes` + `everysec` when Redis holds data you need after a restart |
+| `save` | `3600 1 300 100 60 10000` | Keep for backups, or disable on caches to avoid forks |
+| `io-threads` | 1 | Try 2 to 4 on busy instances with many connections; measure |
+| `lazyfree-lazy-user-del`, `lazyfree-lazy-eviction` | `no` | `yes`: free memory on bio threads |
+| `timeout` | 0 | Close idle clients after a few minutes if clients leak connections |
+| `protected-mode`, `bind`, ACLs, TLS | protected | Never expose Redis to the internet; require ACL users and passwords |
+| Transparent huge pages | OS-dependent | `never` |
+
+### Caching patterns
+
+- **Cache-aside** (most common): read from Redis; on a miss, read the database and `SET` with a TTL. On writes, update the database, then **delete** the cache key rather than updating it, to avoid racing writers leaving stale data.
+- **Add jitter to TTLs** (for example 10 minutes ± 10%) so thousands of keys written together do not expire together.
+- **Stampede protection**: when a hot key expires, let one request recompute it (a short `SET NX` lock or a "stale while revalidate" value) instead of 1,000 requests hitting the database at once.
+- **Hot keys**: one key on one shard can saturate that shard's single thread. Use client-side caching (RESP3 tracking, Lettuce/Redisson local caches) or split the key. Redis 8.6 added hot-key detection.
+
+### Capacity rules of thumb (from our measurements)
+
+- **One process ≈ one core**: about 150,000 simple commands per second without pipelining, several times more with it.
+- **Memory**: about 70 to 90 bytes of overhead per key on top of its data, less in small hashes.
+- **Fork**: about 13 ms of main-thread pause per GB of dataset on this VM, plus copy-on-write memory proportional to the write rate during the save.
+
+### What to monitor
+
+`used_memory` against `maxmemory`, `evicted_keys`, `expired_keys`, `keyspace_hits`/`keyspace_misses` (hit ratio), `connected_clients`, `blocked_clients`, `instantaneous_ops_per_sec`, `latest_fork_usec`, `master_repl_offset` minus each replica's offset (lag), `SLOWLOG` entries, and the main thread's CPU (not the machine's).
+
+## Flavors and vendors <Level of="intermediate" />
+
+| Product | Who | License / model | Notes |
+|---|---|---|---|
+| **Redis Open Source** 8.12 | Redis Ltd. | AGPLv3, or RSALv2 / SSPLv1 | Bundles JSON, time series, probabilistic types, vector sets and the query engine |
+| **Redis Software / Redis Cloud** | Redis Ltd. | Commercial | Active-active geo-replication (CRDTs), Redis on Flash, enterprise support |
+| **Valkey** 9.2 | Linux Foundation (AWS, Google, Oracle, Alibaba, Ericsson and others) | BSD-3 | Fork of Redis 7.2.4; multi-threaded I/O redesign, forkless snapshots and replication compression in 9.2 |
+| **Amazon ElastiCache** | AWS | Managed Valkey, Redis OSS, Memcached | Valkey is priced 20% lower (nodes) and 33% lower (serverless) than the other engines |
+| **Amazon MemoryDB** | AWS | Managed Valkey / Redis OSS | Durable: writes go to a multi-zone transaction log before acknowledging |
+| **Google Memorystore** | Google Cloud | Managed Valkey, Redis | Memorystore for Valkey is the recommended path |
+| **Azure Managed Redis** | Microsoft | Redis Enterprise software | Replaces Azure Cache for Redis: Enterprise tiers retire March 2027, Basic/Standard/Premium in September 2028 |
+| **Dragonfly** | DragonflyDB | Business Source License | Redis-compatible, multi-threaded shared-nothing engine on one machine |
+| **Garnet** | Microsoft Research | MIT | Redis protocol server in .NET, used inside Azure services |
+| **KeyDB** | Snap | BSD | Multi-threaded Redis fork; development has slowed |
+
+## Real-world problems and incidents <Level of="expert" />
+
+<Incident title="ChatGPT showed users other users' data (redis-py connection bug)" when="March 20, 2023">
+A bug in the asyncio Redis client for Python left a connection in a corrupted state when a request was cancelled after its command was sent but before the reply was read. The next request on that pooled connection read the previous request's reply. A server change that morning increased cancellations, and for about nine hours some ChatGPT users saw other users' chat titles; for about 1.2% of ChatGPT Plus subscribers active in that window, name, email, payment address and the last four card digits could have been visible to someone else. Lesson: the client library and its connection pool are part of your data path. Cancellation and timeouts must discard the connection, and cached data should be checked against the requesting user.
+</Incident>
+
+<Incident title="GitLab: latency spikes from eviction storms" when="2022">
+GitLab's Redis cache sat at `maxmemory` and every few minutes entered a burst of evictions on the main thread. Throughput fell from about 25,000 to 5,000 calls per second for several seconds, queued requests grew client buffers, which pushed memory over the limit again, and about 2 million requests per weekday took over one second. The fix was not tuning eviction but reducing memory pressure: the default cache TTL went from 2 weeks to 8 hours, and some keys moved to client-side caching or another instance. Lesson: a cache that lives at its memory limit spends its single thread evicting.
+</Incident>
+
+<Incident title="RediShell: a 13-year-old Lua bug with CVSS 10 (CVE-2025-49844)" when="October 2025">
+Wiz found a use-after-free in Redis's embedded Lua interpreter: an authenticated client could send a crafted script that escaped the sandbox and executed code on the host. It affected every Redis version with Lua scripting. About 330,000 Redis instances were reachable from the internet, about 60,000 of them without any authentication. Fixed in 6.2.20, 7.2.11, 7.4.6, 8.0.4 and 8.2.2. Lesson: "authenticated" is not much protection if the password is empty or shared by every service; restrict `EVAL`/`EVALSHA` with ACLs where scripts are not needed, and patch.
+</Incident>
+
+<Incident title="HeadCrab: 1,200 exposed Redis servers turned into a mining botnet" when="2021 to 2023">
+Attackers connected to Redis servers exposed to the internet without authentication, made them replicas of an attacker-controlled primary with `SLAVEOF`, synchronized a malicious module to disk, and loaded it with `MODULE LOAD`. Aqua Nautilus counted at least 1,200 infected servers mining cryptocurrency. Lesson: Redis is designed for trusted networks. Keep `protected-mode`, `bind` to private addresses, require ACL passwords, and disable `MODULE`, `SLAVEOF`/`REPLICAOF`, `CONFIG` and `DEBUG` for application users.
+</Incident>
+
+<Incident title="The cache stampede after a deploy" when="recurring">
+A team deploys a new key format (`product:v2:42`). Every key is a miss at once, every service instance queries the database for the same hot products, the database saturates, requests time out, and the cache is never filled because the database never answers. Lesson: warm caches before switching, add TTL jitter, let only one request rebuild a key, and give cache misses a concurrency limit toward the database.
+</Incident>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Microsecond operations: about 160,000 commands per second per core, far more with pipelining',
+    'Rich data structures with atomic server-side operations: counters, sorted sets, streams, geo, JSON, vectors',
+    'Simple to run and to reason about: one thread, no locks, predictable behavior',
+    'Built-in replication, Sentinel failover and Cluster sharding; every cloud offers it managed',
+    'Clients in every language; Lettuce and Jedis are mature and Spring Boot supports them out of the box',
+  ]}
+  cons={[
+    'All data must fit in RAM, which is expensive at hundreds of GB',
+    'One slow command or big key blocks every client of that process',
+    'Asynchronous replication: acknowledged writes can be lost on failover',
+    'One process uses about one core; scaling out means sharding and slot-aware key design',
+    'Licensing split since 2024: Redis (AGPL/RSAL/SSPL) and Valkey (BSD) are drifting apart in features',
+    'Insecure if exposed: no authentication by default in older setups, and a history of mass exploitation',
+  ]}
+/>
+
+## Alternatives and comparisons
+
+| Need | Pick | Why |
+|---|---|---|
+| Plain cache of opaque values, many cores | **Memcached** | Multi-threaded, simple, no persistence or data types |
+| Redis compatibility, open source license | **Valkey** | BSD fork, default engine on AWS and Google Cloud |
+| More throughput on one big machine | **Dragonfly**, Redis/Valkey with I/O threads, or Redis Cluster | Multi-threaded engines use all cores in one process |
+| Cache inside the JVM | **Caffeine** | Nanoseconds instead of a network round trip; per-instance, not shared |
+| Data grid with Java objects and compute | **Hazelcast**, Apache Ignite | Embedded or client-server, distributed maps and queries |
+| Durable key-value at any scale | **DynamoDB**, Cassandra, ScyllaDB | Disk-backed, replicated with quorums |
+| Event log with long retention and replay | **Kafka** | Redis Streams are fine for small, short-lived logs |
+| Locks and leader election that must be correct | **etcd**, ZooKeeper | Consensus-based (Raft, ZAB) with fencing |
+
+## Market today and the future
+
+Redis is the most popular key-value store by a wide margin: in DB-Engines' September 2026 key-value ranking it scores 158, against 56 for DynamoDB and 13 for Memcached; Valkey is 14th but growing quickly as cloud providers move their managed offerings to it.
+
+The split shapes the next years. **Redis** returned to an open source license (AGPLv3) with Redis 8 and is betting on being a complete real-time data platform: built-in JSON, time series, vector sets and a query engine, with antirez back working on vector search. **Valkey** focuses on the core engine and is backed by the clouds: multi-threaded I/O, lower memory per key, forkless snapshots, and distributed KV caching for LLM inference in 9.2. For most applications the commands are the same, but features added after 2024 (vector sets, JSON in core on one side, path hashes on the other) are no longer shared.
+
+AI is the new driver for both: semantic caches for LLM responses, vector similarity search, agent memory, and KV-cache sharing across GPU fleets.
+
+## References
+
+- [Redis release lifecycle and versions (endoflife.date)](https://endoflife.date/redis) and [Redis 8.12.2 security release notes coverage](https://computingforgeeks.com/redis-8-12-2-security-release/)
+- [Redis 8 GA announcement (May 2025)](https://redis.io/blog/redis-8-ga/) and [Redis 8.0-M03: new I/O threading](https://redis.io/blog/redis-8-0-m03-is-out-even-more-performance-new-features/)
+- [Redis licenses](https://redis.io/legal/licenses/) and [InfoQ: Redis returns to open source with AGPLv3](https://www.infoq.com/news/2025/05/redis-agpl-license)
+- [Valkey downloads](https://valkey.io/download/), [Valkey 8.0 performance](https://valkey.io/blog/valkey-8-0-0-rc1/) and [Valkey 9.2 release (Nov 2026)](https://www.linuxfoundation.org/press/valkey-9.2-lowers-cost-of-ai-workloads-on-existing-infrastructure-alongside-new-distributed-kv-caching-capability)
+- [OpenAI: March 20 ChatGPT outage](https://openai.com/index/march-20-chatgpt-outage)
+- [GitLab: How we diagnosed and resolved Redis latency spikes](https://about.gitlab.com/blog/how-we-diagnosed-and-resolved-redis-latency-spikes/)
+- [CVE-2025-49844 (NVD)](https://nvd.nist.gov/vuln/detail/CVE-2025-49844) and [The Hacker News: 13-year Redis flaw, CVSS 10](https://thehackernews.com/2025/10/13-year-redis-flaw-exposed-cvss-100.html)
+- [Aqua Nautilus: HeadCrab Redis malware](https://www.aquasec.com/blog/headcrab-attacks-servers-worldwide-with-novel-state-of-art-redis-malware/)
+- [Martin Kleppmann: How to do distributed locking (2016)](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html)
+- [Amazon ElastiCache for Valkey launch and pricing](https://aws.amazon.com/about-aws/whats-new/2024/10/amazon-elasticache-valkey) and [Azure Cache for Redis retirement FAQ](https://learn.microsoft.com/azure/azure-cache-for-redis/retirement-faq)
+- [DB-Engines ranking of key-value stores](https://db-engines.com/en/ranking/key-value+store)
+- [Experiment code and raw results for this topic](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/redis)

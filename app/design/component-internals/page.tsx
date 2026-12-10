@@ -1,6 +1,7 @@
 import { TomcatAnatomy, TomcatTimeline } from '@/components/figures/TomcatInternals';
 import { NginxAnatomy, NginxTimeline } from '@/components/figures/NginxInternals';
 import { ApiGatewayAnatomy, ApiGatewayTimeline } from '@/components/figures/ApiGatewayInternals';
+import { RedisAnatomy, RedisTimeline } from '@/components/figures/RedisInternals';
 
 // Design preview for the "how it works inside" figures. Not linked from navigation.
 export const metadata = { title: 'Component internals figures · Components Handbook' };
@@ -19,6 +20,9 @@ export default function ComponentInternalsPreview() {
       <h2 id="api-gateway">API gateway</h2>
       <ApiGatewayAnatomy />
       <ApiGatewayTimeline />
+      <h2 id="redis">Redis</h2>
+      <RedisAnatomy />
+      <RedisTimeline />
     </div>
   );
 }
