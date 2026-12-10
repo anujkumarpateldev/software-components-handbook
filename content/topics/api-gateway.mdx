@@ -1,0 +1,634 @@
+export const tagline = 'An API gateway is the single front door to your services: it authenticates callers, enforces rate limits and quotas, routes each request to the right service, and records what happened. Every request pays for that door, so how it is built decides your latency, your security and your blast radius.';
+
+## TL;DR <Level of="beginner" />
+
+- An **API gateway** is a reverse proxy that understands APIs. Besides routing, it does the work every service would otherwise repeat: **authentication**, **authorization**, **rate limiting and quotas**, **request and response transformation**, **caching**, and **logging, metrics and tracing**.
+- It sits between clients (mobile apps, browsers, partners, AI agents) and your services. Clients see one stable API; behind it you can split, move, version and scale services freely.
+- Every feature costs latency on every request. We measured a plain proxy hop at **16 µs of CPU in Nginx** and **113 µs in Spring Cloud Gateway**. Checking a JWT in Java added **41 µs with RS256** but **770 µs with ES256**, and a Redis rate-limit check doubled the p99 latency.
+- Rate limiting is subtle: a "100 requests per second" fixed-window or token-bucket limit let through **up to 200 in one second** in our simulation, and local limits on N gateway instances allow **N times** the intended rate.
+- Main products: **Kong**, **Apigee**, **AWS API Gateway**, **Azure API Management**, **Envoy-based gateways**, **Apache APISIX**, **Tyk** and, for Java teams, **Spring Cloud Gateway**. The newest category is **AI gateways** for LLM and agent traffic.
+
+## Why it exists <Level of="beginner" />
+
+### The problem: every client talks to every service
+
+When a company splits a monolith into microservices, a mobile app that used to call one server now needs data from the user, order, payment, catalog and recommendation services. Without a gateway:
+
+- Clients must know the address of every service, and every change in the backend breaks clients.
+- Every service re-implements the same concerns: token validation, rate limits, CORS, logging, request size limits. Each team implements them a little differently, and one forgotten check becomes a breach.
+- Mobile clients make many round trips over slow networks.
+- There is no single place to see who calls what, or to cut off an abusive client.
+
+An API gateway puts **one front door** in front of all services. Cross-cutting concerns are configured once, centrally, and the services behind it can focus on business logic.
+
+### A short history
+
+| When | What happened |
+|---|---|
+| 2000s | **SOA and the enterprise service bus (ESB)**: heavy middleware that routed, transformed (XML, SOAP) and orchestrated. Powerful but slow and centralized |
+| 2004–2010 | **API management** appears: Apigee, Mashery, Layer7, 3scale sell gateways, developer portals and analytics to companies opening APIs to partners |
+| 2013 | **Netflix Zuul**: an open-source edge gateway in Java for routing and resilience at Netflix scale |
+| Jul 2015 | **AWS API Gateway** launches, alongside the rise of serverless (Lambda) |
+| 2015 | **Kong** is open-sourced by Mashape, built on Nginx and Lua (OpenResty) |
+| 2016 | **Google acquires Apigee** (about $625 million); Netflix describes **Zuul 2**, rebuilt as asynchronous and non-blocking on Netty |
+| 2018 | **Salesforce acquires MuleSoft** (about $6.5 billion); **Spring Cloud Gateway** replaces Zuul in the Spring ecosystem |
+| 2019–2023 | **Envoy**-based gateways and the Kubernetes **Gateway API** (v1.0 in Oct 2023) standardize routing in Kubernetes |
+| 2024 | IBM acquires **webMethods** from Software AG |
+| 2024–2026 | **AI gateways** for LLM traffic: token-based limits, model routing, prompt guards, and gateways for MCP (Model Context Protocol) tool calls |
+| Jun 2026 | Gateway API v1.6: TCPRoute and UDPRoute graduate to Standard |
+| Jul 2026 | Kong Gateway 3.15; Kong is named a Leader in the 2026 Gartner Magic Quadrant for API Management for the seventh year |
+
+## Mental model and architecture <Level of="beginner" />
+
+Think of an **airport**:
+
+- **Passport control** checks who you are (authentication) and whether you may enter (authorization).
+- **Gates and signs** send each passenger to the right plane (routing).
+- **Capacity limits** stop more people boarding than the plane holds (rate limits, quotas).
+- **Customs forms** are translated into a standard format (transformation).
+- **Cameras and logs** record who went where (observability).
+
+Passengers never deal with the airline's internal systems; they deal with the airport.
+
+### Gateway, reverse proxy, load balancer, service mesh
+
+These overlap, and products blur the lines:
+
+| Component | Main job | Knows about |
+|---|---|---|
+| **Load balancer** (L4/L7) | Spread connections or requests over identical servers | Servers, health |
+| **Reverse proxy** (Nginx) | Terminate TLS, buffer, serve static files, forward | Hosts and paths |
+| **API gateway** | Expose many services as one API with policies per API and per consumer | APIs, routes, **consumers**, keys, tokens, plans |
+| **API management** | Gateway plus developer portal, API catalog, analytics, monetization, lifecycle | API products and their users |
+| **Service mesh** (Istio, Linkerd) | Policies for **service-to-service** (east-west) traffic, usually with sidecars or node proxies | Workload identities (mTLS) |
+
+The key difference: a reverse proxy knows **hosts and paths**, an API gateway also knows **who is calling** (consumer, application, plan) and applies policies per caller.
+
+### The parts of a gateway
+
+```text
+                 ┌──────────────────────── control plane ───────────────────────┐
+  admins, CI ──▶ │ Admin API / GitOps · config store · developer portal · keys  │
+                 └───────────────┬──────────────────────────────────────────────┘
+                                 │ push config (xDS, DB sync, files)
+                 ┌───────────────▼──────────── data plane (N replicas) ─────────┐
+clients ──TLS──▶ │ router ─▶ [authn] ─▶ [authz] ─▶ [rate limit] ─▶ [transform] ─┼──▶ services
+                 │        ◀─ [cache] ◀─ [transform] ◀─ [log, metrics, trace] ◀─┤
+                 └──────────┬──────────────────┬───────────────────────────────┘
+                            │                  │
+                       identity provider     Redis (counters), cache
+                       (JWKS keys, OAuth)    observability backends
+```
+
+- The **data plane** handles traffic. It must be fast and stateless, and keep working if the control plane is down.
+- The **control plane** stores configuration (routes, plugins, consumers, credentials) and pushes it to the data plane.
+- **Plugins or filters** form a chain that runs on every request: in Kong (Lua plugins in Nginx phases), Envoy (HTTP filter chain), Spring Cloud Gateway (`GatewayFilter`s), AWS (authorizers, usage plans, mapping templates).
+
+## How it works, step by step <Level of="intermediate" />
+
+Three views: one request **through the filter chain**, how **OAuth tokens** are checked, and how a **distributed rate limit** decides.
+
+<DiagramTabs tabs={[
+  {
+    label: '1. One request through the gateway',
+    content: (
+      <StepDiagram
+        title="GET /v1/orders/42 through an API gateway"
+        actors={['Mobile app', 'Gateway', 'Redis', 'Orders service']}
+        steps={[
+          {
+            from: 'Mobile app', to: 'Gateway', label: 'HTTPS GET /v1/orders/42 + Bearer token',
+            levels: {
+              overview: <p>The app calls one public hostname, <code>api.example.com</code>. It does not know that orders live in a separate service.</p>,
+              protocol: <p>TLS is terminated at the gateway (or at a load balancer just in front of it). HTTP/2 or HTTP/3 to the client, HTTP/1.1 or HTTP/2 to services.</p>,
+              os: <p>The gateway is an event-driven proxy (Nginx/OpenResty, Envoy, Netty) or a managed service. Each replica handles thousands of concurrent connections.</p>,
+            },
+          },
+          {
+            from: 'Gateway', to: 'Gateway', label: 'route match, authenticate, authorize',
+            note: 'JWT checked locally',
+            levels: {
+              overview: <p>The gateway finds the route for <code>/v1/orders/*</code>, checks the access token, and checks that the token allows reading orders.</p>,
+              protocol: <p>For a JWT, it verifies the signature with the identity provider's public key (cached from its JWKS URL), then checks <code>exp</code>, <code>iss</code>, <code>aud</code> and scopes such as <code>orders:read</code>. API keys are looked up in a local cache of consumers.</p>,
+              os: <p>The signature check is pure CPU: about 41 µs for RS256 and 770 µs for ES256 in JDK 21 on our test machine (see the deep dive).</p>,
+            },
+          },
+          {
+            from: 'Gateway', to: 'Redis', label: 'rate limit: EVALSHA token bucket',
+            levels: {
+              overview: <p>The gateway asks a shared counter store whether this consumer still has quota. All gateway replicas share the same counters.</p>,
+              protocol: <p>A Lua script in Redis refills the consumer's bucket based on elapsed time and takes one token, atomically. The gateway returns <code>429 Too Many Requests</code> with <code>Retry-After</code> if the bucket is empty.</p>,
+              os: <p>This is a network round trip on the critical path of every request. In our test it lowered throughput by 43% and doubled p99 latency.</p>,
+            },
+          },
+          {
+            from: 'Gateway', to: 'Orders service', label: 'forward with identity headers',
+            levels: {
+              overview: <p>The request goes to a healthy orders instance. The gateway adds headers such as <code>X-User-Id</code> and a trace ID, and removes the client's token if services do not need it.</p>,
+              protocol: <p>The upstream is found by service discovery (Kubernetes Service, Consul, DNS). Timeouts and retries are per route: retry only idempotent requests, and only within a retry budget.</p>,
+              os: <p>The gateway keeps pools of keep-alive (or HTTP/2) connections to each service so it does not open a TCP or TLS connection per request.</p>,
+            },
+          },
+          {
+            from: 'Orders service', to: 'Gateway', label: '200 OK + JSON',
+            levels: {
+              overview: <p>The service answers. The gateway can cache the response, change it (remove internal fields, rename), or compress it.</p>,
+            },
+          },
+          {
+            from: 'Gateway', to: 'Mobile app', label: 'response + rate-limit headers',
+            levels: {
+              overview: <p>The client gets the response, with headers telling it how much quota is left. The gateway logs the call with consumer, route, status and latency.</p>,
+              protocol: <p>Logs, metrics and traces (OpenTelemetry) are sent asynchronously so they do not slow the response.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '2. OAuth 2.0 and JWT',
+    content: (
+      <StepDiagram
+        title="How the gateway trusts a token it did not issue"
+        actors={['Client', 'Identity provider', 'Gateway', 'Service']}
+        steps={[
+          {
+            from: 'Client', to: 'Identity provider', label: 'log in / client credentials',
+            levels: {
+              overview: <p>The user logs in (or a backend authenticates with a client ID and secret) at the identity provider: Okta, Auth0, Entra ID, Keycloak, Cognito.</p>,
+              protocol: <p>OAuth 2.0 authorization code flow with PKCE for apps, client credentials for machine-to-machine calls.</p>,
+            },
+          },
+          {
+            from: 'Identity provider', to: 'Client', label: 'access token (JWT, 5–60 min)',
+            levels: {
+              overview: <p>The client receives a signed token that says who it is, for which API (audience) and what it may do (scopes), and when it expires.</p>,
+              protocol: <p>The token is signed with the provider's private key (RS256, ES256 or EdDSA). Anyone with the public key can check it; nobody else can create one.</p>,
+            },
+          },
+          {
+            from: 'Gateway', to: 'Identity provider', label: 'fetch JWKS (cached, refreshed)',
+            note: 'not per request',
+            levels: {
+              overview: <p>The gateway downloads the provider's public keys once and caches them, refreshing periodically and when it sees an unknown key ID.</p>,
+              protocol: <p>The <code>kid</code> header in the token names the key. Key rotation works by publishing the new key in the JWKS before signing with it.</p>,
+            },
+          },
+          {
+            from: 'Client', to: 'Gateway', label: 'API call + Bearer token',
+            levels: {
+              overview: <p>The gateway verifies the token locally, without calling the identity provider, which is why JWT validation scales.</p>,
+              protocol: <p>The alternative is <b>token introspection</b> (RFC 7662): the gateway asks the provider about every opaque token. It allows instant revocation but adds a network call; gateways usually cache the result for a few seconds.</p>,
+            },
+          },
+          {
+            from: 'Gateway', to: 'Service', label: 'forward + verified claims',
+            levels: {
+              overview: <p>The service receives the request with the caller's identity. It must still check that this user may access <b>this specific order</b>: the gateway knows the scope, not the data.</p>,
+              protocol: <p>Many teams forward the original JWT so the service can verify it too (zero trust), or the gateway mints a short-lived internal token.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '3. Distributed rate limit',
+    content: (
+      <StepDiagram
+        title="Three gateway replicas, one shared limit"
+        actors={['Client', 'Gateway A', 'Gateway B', 'Redis']}
+        steps={[
+          {
+            from: 'Client', to: 'Gateway A', label: 'request 1',
+            levels: {
+              overview: <p>A load balancer spreads the client's requests across gateway replicas. The limit (100 requests per second for this API key) must hold across all of them.</p>,
+            },
+          },
+          {
+            from: 'Gateway A', to: 'Redis', label: 'take 1 token from key:abc',
+            levels: {
+              overview: <p>Replica A asks Redis to take a token from this key's bucket. Redis is single-threaded, so the Lua script runs atomically.</p>,
+              protocol: <p>The script stores two values per key (tokens and last refill time), with an expiry so idle keys disappear.</p>,
+            },
+          },
+          {
+            from: 'Client', to: 'Gateway B', label: 'request 2',
+            levels: {
+              overview: <p>The next request lands on replica B, which checks the <b>same</b> counter. With local in-memory limits instead, each replica would allow the full 100 per second.</p>,
+            },
+          },
+          {
+            from: 'Gateway B', to: 'Redis', label: 'bucket empty → 429',
+            levels: {
+              overview: <p>If the bucket is empty, B returns <code>429 Too Many Requests</code> with <code>Retry-After</code>.</p>,
+              os: <p>If Redis is slow or down, the gateway must choose: <b>fail open</b> (allow, losing protection) or <b>fail closed</b> (reject, taking the API down). Most public APIs fail open with a local fallback limit.</p>,
+            },
+          },
+          {
+            from: 'Gateway A', to: 'Redis', label: 'large scale: local counters + periodic sync',
+            levels: {
+              overview: <p>At very high rates, gateways count locally and synchronize with the central store every few hundred milliseconds. This trades a little accuracy for removing Redis from every request.</p>,
+              protocol: <p>Envoy's global rate limit service, Kong's <code>sync_rate</code> setting and Cloudflare's edge counters use variations of this idea.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+]} />
+
+## Internals: system and OS level <Level of="expert" />
+
+### What a gateway is built on
+
+| Gateway | Engine | Plugin model | Config delivery |
+|---|---|---|---|
+| **Kong** | Nginx + LuaJIT (OpenResty) | Lua plugins attached to Nginx phases (rewrite, access, header_filter, body_filter, log); Go, Python, JavaScript via plugin servers; WebAssembly filters | PostgreSQL, DB-less YAML, or hybrid mode (control plane pushes to data planes) |
+| **Apache APISIX** | Nginx + LuaJIT | Lua plugins, plus external plugins in Java, Go, Python | etcd watch: changes apply in milliseconds without reload |
+| **Envoy-based** (Envoy Gateway, Istio, Gloo, Contour) | C++ event loop per thread | Native HTTP filters, Lua, WebAssembly, external authorization and rate-limit services over gRPC | xDS APIs: the control plane streams routes, clusters and secrets |
+| **Spring Cloud Gateway** | Reactor Netty (WebFlux) or Servlet with virtual threads (Server MVC) | Java `GatewayFilter`s and predicates | Spring config, Java DSL, refresh events |
+| **Tyk**, **KrakenD** | Go | Go plugins, JavaScript, gRPC | Dashboard or files; KrakenD is stateless config-only |
+| **AWS API Gateway** | Managed (internals not public) | Lambda authorizers, usage plans, mapping templates (VTL) | Deployments to stages |
+
+### Where the time goes
+
+Each feature is either **pure CPU** in the gateway process or a **network call** on the request path. Network calls dominate latency; CPU work dominates capacity.
+
+| Step | Typical cost | Notes |
+|---|---|---|
+| TLS on an existing connection | a few µs | New handshakes cost 300 to 600 µs each (see the Nginx topic) |
+| Parse, route match | a few µs | Radix trees or compiled regexes; thousands of routes are fine |
+| API key lookup | under 1 µs if cached | A database lookup per request is a classic mistake |
+| JWT verification | 1 µs (HS256) to 770 µs (ES256 in JDK 21) | Measured below; native libraries are 6 to 9 times faster for ECDSA |
+| Rate limit, local memory | under 1 µs | Not shared between replicas |
+| Rate limit, Redis | one network round trip (0.1–1 ms in a zone) | Lowered our throughput by 43% |
+| External authorization call | one network round trip | Cut Nginx throughput from 115,000 to 71,000 req/s |
+| Request/response transformation | depends on body size | Parsing and rewriting JSON bodies forces full buffering |
+| Logging | small if asynchronous | Synchronous log shipping can block the worker |
+
+### Buffering vs streaming
+
+A gateway that inspects or transforms bodies must **buffer** them. That breaks or delays streaming responses: Server-Sent Events, gRPC streaming, WebSockets and **LLM token streams**. Production gateways stream by default and buffer only on routes that need body access, with size limits (AWS REST APIs: 10 MB payload maximum).
+
+### Timeouts, retries and connection pools
+
+- **Timeouts nest.** Client timeout > gateway timeout > service timeout > database timeout. If the gateway gives up before the service, the service keeps working on a request nobody waits for.
+- **Retries multiply load.** A gateway retrying 3 times in front of services that also retry 3 times turns one failing request into 16 attempts. Retry only idempotent requests, add jitter, and cap retries to a percentage of traffic (a **retry budget**, as in Envoy and Linkerd).
+- **Circuit breakers** stop sending to a failing service for a while, returning errors fast instead of piling up waiting requests.
+- **Upstream connection pools** avoid a TCP and TLS handshake per request; their size limits concurrency to each service.
+
+### How configuration changes reach the data plane
+
+- **Reload-based** (Nginx config files): the new config starts new workers. Fine for occasional changes, slow for thousands of routes changing per minute.
+- **Database polling** (Kong traditional mode): each node polls PostgreSQL and rebuilds its router in memory.
+- **Streaming** (Envoy xDS, APISIX with etcd, Kong hybrid mode): the control plane pushes deltas; the data plane applies them without dropping connections.
+- In every model, **the data plane must keep serving with its last known config** when the control plane is down. A gateway that cannot start without the control plane turns a control-plane outage into a full outage.
+
+## In Java <Level of="expert" />
+
+### Spring Cloud Gateway
+
+Spring Cloud Gateway (SCG) is the standard gateway for Java teams. Version 5.x (Spring Cloud 2025.1 and 2026.0, on Spring Boot 4) ships two variants:
+
+| | Server WebFlux | Server Web MVC |
+|---|---|---|
+| Starter | `spring-cloud-starter-gateway-server-webflux` | `spring-cloud-starter-gateway-server-webmvc` |
+| Engine | Reactor Netty, event loops (one per core) | Servlet container (Tomcat), works well with virtual threads |
+| Programming model | Reactive (`Mono`, `Flux`), never block | Plain blocking code, simpler to debug |
+| Best for | Many concurrent connections, streaming | Teams that know Spring MVC; blocking libraries |
+
+A route in Java DSL with JWT checks done by Spring Security and a Redis rate limiter:
+
+```java
+@Bean
+RouteLocator routes(RouteLocatorBuilder b, RedisRateLimiter limiter, KeyResolver byApiKey) {
+    return b.routes()
+        .route("orders", r -> r.path("/v1/orders/**")
+            .filters(f -> f
+                .stripPrefix(1)
+                .requestRateLimiter(c -> c.setRateLimiter(limiter).setKeyResolver(byApiKey))
+                .circuitBreaker(c -> c.setName("orders").setFallbackUri("forward:/fallback/orders"))
+                .retry(c -> c.setRetries(2).setMethods(HttpMethod.GET)))
+            .uri("lb://orders-service"))          // client-side load balancing via discovery
+        .build();
+}
+
+@Bean
+SecurityWebFilterChain security(ServerHttpSecurity http) {
+    return http
+        .authorizeExchange(a -> a.pathMatchers("/v1/orders/**").hasAuthority("SCOPE_orders:read")
+                                 .anyExchange().authenticated())
+        .oauth2ResourceServer(o -> o.jwt(Customizer.withDefaults()))   // JWKS fetched and cached
+        .build();
+}
+```
+
+```properties
+spring.security.oauth2.resourceserver.jwt.issuer-uri=https://auth.example.com/
+spring.data.redis.host=redis
+spring.cloud.gateway.server.webflux.httpclient.connect-timeout=1000
+spring.cloud.gateway.server.webflux.httpclient.response-timeout=5s
+```
+
+### Measured: what SCG costs compared to Nginx
+
+On the same two cores with the same trivial backend ([scripts](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/api-gateway)), SCG proxied **17,000 to 18,400 req/s** using 197% CPU: about **113 µs of CPU per request**. Nginx proxied 119,000 req/s at 190% CPU: about **16 µs**. The JVM version pays for Reactor operators, Netty pipelines, object allocation and garbage collection, and a general-purpose filter framework.
+
+That is fine for most companies: 18,000 requests per second on two cores is more than many APIs receive. It matters when the gateway is shared by hundreds of services, and it is why high-volume edges use Envoy, Nginx/OpenResty or managed gateways, with SCG used where routing logic is best written in Java.
+
+### JWT verification in the JDK is surprisingly uneven
+
+We measured signature verification with JDK 21's own providers on one core:
+
+| Algorithm | JDK 21 verify | OpenSSL 3.0 verify, same core |
+|---|---|---|
+| HS256 (HMAC) | 0.9 µs | (similar) |
+| RS256 (RSA-2048) | **41 µs** | 23 µs |
+| ES256 (ECDSA P-256) | **770 µs** | 83 µs |
+| EdDSA (Ed25519) | 725 µs | 126 µs |
+
+In our gateway, switching from RS256 to ES256 tokens dropped throughput from 11,800 to **2,100 req/s**. Practical consequences for Java gateways and resource servers:
+
+- **RS256 is the cheapest public-key algorithm to verify** in Java (RSA verification uses a small public exponent). ES256 is cheap to **sign** but expensive to **verify** in the JDK. Check which algorithm your identity provider uses.
+- **HS256** is fastest but needs the shared secret in every verifier, so any compromised service can mint tokens. Use it only inside one trust boundary.
+- Cache verified tokens for their lifetime, keyed by a hash of the token (many SCG and Spring Security setups do not by default).
+- Newer JDKs keep optimizing elliptic-curve code; measure on your version before deciding.
+
+### Never block the event loop
+
+In SCG WebFlux, filters run on a handful of Netty event-loop threads (one per core). One blocking call (JDBC, a synchronous HTTP client, `Thread.sleep`, reading a file, a slow `synchronized` block) stalls **every request on that thread**. Use reactive clients (`WebClient`, reactive Redis), move unavoidable blocking work to `Schedulers.boundedElastic()`, and detect mistakes in tests with **BlockHound**. Netflix rebuilt Zuul 1 (blocking, thread per request) as **Zuul 2** on Netty for exactly this reason, and later found the async model much harder to debug, which is why the Web MVC variant with virtual threads is attractive today.
+
+### JVM settings that matter for a gateway
+
+- **Heap and GC:** gateways create short-lived garbage per request; use G1 or generational ZGC, and size the heap so young collections are frequent and short.
+- **Direct memory:** Netty uses pooled off-heap buffers; set `-XX:MaxDirectMemorySize` with headroom, and watch for `ByteBuf` leaks (`-Dio.netty.leakDetection.level=simple`).
+- **Event-loop count:** Reactor Netty uses the number of available CPUs; in containers set CPU limits correctly or the JVM sees the wrong count.
+- **Connection pool to services:** `spring.cloud.gateway.server.webflux.httpclient.pool.*` (max connections, idle time) must fit the services' keep-alive timeouts, the same issue as Nginx and Tomcat.
+
+## Advanced deep dives <Level of="expert" />
+
+<DeepDive title="Where does a gateway's time go? Measured feature by feature" question="Your gateway adds 3 ms to every call and needs 12 cores. Which features are you paying for, and which ones are on the critical path?">
+
+We ran the same trivial backend (28-byte JSON from Nginx) behind two gateways pinned to two cores, and turned on one feature at a time, measuring requests per second on two gateway cores. `wrk` with 50 connections, everything on one 4-vCPU VM ([scripts and raw results](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/api-gateway)).
+
+<CostBars unit="req/s" rows={[
+  { label: 'Backend directly, no gateway', value: 155436, tone: 'good', note: 'limited by the 1-core backend' },
+  { label: 'Nginx: proxy only', value: 115543, tone: 'good', note: '16 µs CPU per request' },
+  { label: 'Nginx: + local rate limit (limit_req)', value: 114098, tone: 'good', note: 'in-memory: almost free' },
+  { label: 'Nginx: + external auth call (auth_request)', value: 70979, tone: 'warn', note: 'one extra HTTP call per request' },
+  { label: 'Spring Cloud Gateway: proxy only', value: 18412, tone: 'warn', note: '113 µs CPU per request' },
+  { label: 'SCG: + JWT RS256 verification', value: 11777, tone: 'warn' },
+  { label: 'SCG: + Redis rate limiter', value: 10100, tone: 'warn', note: 'p99 10.5 → 21.3 ms' },
+  { label: 'SCG: + JWT ES256 verification', value: 2115, tone: 'bad', note: 'JDK ECDSA verify ≈ 770 µs' },
+]} />
+
+<DiagramTabs tabs={[
+  {
+    label: '(a) Checks done in-process',
+    content: (
+      <StepDiagram
+        title="(a) Local checks: CPU cost only, no extra latency from the network"
+        actors={['Client', 'Gateway', 'Service']}
+        steps={[
+          { from: 'Client', to: 'Gateway', label: 'request + JWT', levels: { overview: <p>The token is verified with a cached public key and the rate counter is in local memory.</p>, os: <p>Costs are CPU microseconds: parse and route (a few µs), JWT verify (1 to 770 µs depending on algorithm and library), local counter (under 1 µs).</p> } },
+          { from: 'Gateway', to: 'Service', label: 'forward', levels: { overview: <p>Only one network hop is added: gateway to service, over a pooled connection.</p> } },
+          { from: 'Service', to: 'Client', label: 'response', note: 'latency ≈ proxy hop + CPU', levels: { overview: <p>Latency grows only by the CPU time, but every microsecond multiplies by your request rate in cores needed.</p>, hardware: <p>At 10,000 req/s, 770 µs of ES256 verification per request is 7.7 CPU cores spent only on signatures.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '(b) Checks that call other systems',
+    content: (
+      <StepDiagram
+        title="(b) Remote checks: every request waits for other services"
+        actors={['Client', 'Gateway', 'Auth / Redis', 'Service']}
+        steps={[
+          { from: 'Client', to: 'Gateway', label: 'request + opaque token', levels: { overview: <p>The gateway cannot decide alone: it must ask another system.</p> } },
+          { from: 'Gateway', to: 'Auth / Redis', label: 'introspect token / take rate-limit token', note: 'on the critical path', levels: { overview: <p>Each remote check adds a network round trip and a new dependency. Its p99 becomes part of your API's p99.</p>, protocol: <p>In our test, an extra HTTP call per request cut Nginx throughput by 39%, and Redis rate limiting doubled SCG's p99 latency (10.5 to 21.3 ms).</p> } },
+          { from: 'Auth / Redis', to: 'Gateway', label: 'allow', levels: { overview: <p>If this system is slow or down, the gateway must fail open or fail closed. Either choice is a policy decision, not a technical detail.</p> } },
+          { from: 'Gateway', to: 'Service', label: 'forward', levels: { overview: <p>Only now does the real work start.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+**What to take from this:**
+- **Prefer local decisions.** Self-contained JWTs with cached keys beat per-request introspection; cache introspection results for a few seconds when you need revocation.
+- **Pick the token algorithm for your verifiers**, not just your issuer: in Java, RS256 verification was 19 times cheaper than ES256.
+- **Make shared counters asynchronous** at high rates (local counting plus periodic sync), and decide explicitly what happens when the counter store fails.
+- **Keep the gateway thin.** Business logic, heavy body transformations and orchestration of many services belong in services or a BFF, not in the shared gateway that every team depends on.
+
+</DeepDive>
+
+<DeepDive title="Rate limiting: why '100 requests per second' can mean 200" question="You set a limit of 100 requests per second per API key. Your backend still sees bursts of 200. Is the limiter broken?">
+
+No. Most algorithms limit **average** rates, and each allows a different **worst case**. We simulated a client that knows the algorithm: it sends 100 requests just before a window boundary, 100 just after, then floods at 1,000 req/s. We measured the most requests accepted in any sliding second ([simulation](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/api-gateway)):
+
+<CostBars unit="in the worst second" rows={[
+  { label: 'Fixed window (counter per calendar second)', value: 200, tone: 'bad', note: 'boundary burst' },
+  { label: 'Token bucket, burst = 100', value: 199, tone: 'bad', note: 'full bucket + refill' },
+  { label: 'Sliding window counter (weighted)', value: 195, tone: 'warn', note: 'approximation' },
+  { label: 'Token bucket, burst = 20', value: 119, tone: 'warn' },
+  { label: 'Sliding log (exact)', value: 100, tone: 'good', note: 'stores every timestamp' },
+]} />
+
+<DiagramTabs tabs={[
+  {
+    label: '(a) Fixed window boundary',
+    content: (
+      <StepDiagram
+        title="(a) Fixed window: two full windows back to back"
+        actors={['Client', 'Gateway', 'Counter']}
+        steps={[
+          { from: 'Client', to: 'Gateway', label: '100 requests at 0.95–1.00 s', levels: { overview: <p>The counter for second 0 goes from 0 to 100. All accepted.</p>, protocol: <p>Implementation: <code>INCR key:second</code> with <code>EXPIRE</code>. One integer per key per window, very cheap.</p> } },
+          { from: 'Gateway', to: 'Counter', label: 'new window at 1.00 s → reset to 0', levels: { overview: <p>At the boundary, the counter starts again from zero.</p> } },
+          { from: 'Client', to: 'Gateway', label: '100 more at 1.00–1.05 s', note: '200 in 0.1 s', levels: { overview: <p>All accepted again: the backend receives 200 requests in a tenth of a second, twice the limit within one second.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '(b) Limits across replicas',
+    content: (
+      <StepDiagram
+        title="(b) Local limits on N replicas allow N times the rate"
+        actors={['Client', 'Load balancer', 'Gateway 1..N']}
+        steps={[
+          { from: 'Client', to: 'Load balancer', label: '1,000 req/s', levels: { overview: <p>The client sends far more than its limit.</p> } },
+          { from: 'Load balancer', to: 'Gateway 1..N', label: 'round robin', levels: { overview: <p>Each replica sees 1/N of the traffic and enforces 100 req/s on its own.</p>, protocol: <p>Simulated: 1 replica let through 100 req/s, 2 replicas 200, 4 replicas 400, and 8 replicas all 1,000.</p> } },
+          { from: 'Gateway 1..N', to: 'Client', label: 'effective limit = N × 100', levels: { overview: <p>Autoscaling the gateway silently raises everyone's limits. Fixes: a shared store (Redis), dividing the limit by N, consistent hashing of API keys to replicas, or local counters with periodic global sync.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+| Algorithm | Memory per key | Worst-case burst | Used by |
+|---|---|---|---|
+| **Fixed window** | 1 counter | 2 × limit at a boundary | Simple Redis counters, many quotas (per day, per month) |
+| **Sliding log** | 1 timestamp per request | Exact | Small limits where accuracy matters (login attempts) |
+| **Sliding window counter** | 2 counters | Close to exact | Kong Rate Limiting Advanced, Cloudflare (approximations of this idea) |
+| **Token bucket** | 2 numbers | Burst size + rate | AWS API Gateway (rate + burst), Spring Cloud Gateway, Envoy local rate limit |
+| **Leaky bucket / GCRA** | 1 timestamp | Smooth, no bursts | Nginx `limit_req` (leaky bucket with optional `burst` queue) |
+
+**Rules that hold in production:**
+- Always set the **burst** explicitly: it is the real peak your backend must survive.
+- Combine a short-term **rate** limit (per second) with a long-term **quota** (per day or month) for paid plans.
+- Return `429` with `Retry-After` (and `RateLimit` headers) so well-behaved clients back off instead of retrying immediately.
+- Rate-limit by **authenticated identity** (API key, user, tenant), not only by IP: many users share one IP behind mobile carrier NAT, and attackers rotate IPs.
+- A limit protects capacity, not data: it would not have stopped an attacker slowly enumerating records (see incidents).
+
+</DeepDive>
+
+## In production <Level of="intermediate" />
+
+### Where gateways sit
+
+| Pattern | Description | When |
+|---|---|---|
+| **Edge gateway** | One shared gateway for all external traffic, behind a CDN or cloud load balancer | The default for public and partner APIs |
+| **Internal gateway** | A second layer for traffic between business domains or teams | Large organizations with domain boundaries |
+| **Backend for frontend (BFF)** | A gateway-like service per client type (web, iOS, partners) that aggregates calls and shapes responses | Different clients need very different APIs |
+| **Micro-gateway or sidecar** | A small gateway deployed next to each service or team | Teams owning their own policies; service mesh setups |
+| **Managed gateway** | AWS API Gateway, Azure API Management, Apigee, Kong Konnect | No servers to run; fits serverless and small platform teams |
+
+### High availability: one gateway or many?
+
+- **Data plane:** stateless replicas, at least two per zone, behind an L4 load balancer or as Kubernetes pods with anti-affinity and a PodDisruptionBudget. Scale on CPU and connection counts.
+- **Control plane:** separate from the data plane, so admin outages do not affect traffic. Data planes cache their configuration and keep serving.
+- **Shared state** (Redis for counters, a database for consumers): make it highly available, and decide **fail open or fail closed** per policy. Authentication fails closed; rate limiting usually fails open.
+- **Blast radius:** one bad configuration change can break every API at once. Validate configs in CI, roll out to a canary replica or region first, and keep instant rollback.
+
+### Managed gateway limits you will meet (AWS API Gateway, December 2026)
+
+| Limit | Value |
+|---|---|
+| Default account throttle per Region | 10,000 requests/s, burst 5,000 (adjustable; lower in some Regions) |
+| Integration timeout | 50 ms to 29 s by default; Regional and private REST APIs can raise it (since June 2024), possibly lowering the throttle quota |
+| Payload size | 10 MB, not adjustable |
+| Total header size | 20 KB (8 KB for private APIs) |
+
+Long-running work (reports, video processing, LLM agent tasks) should be **asynchronous** behind a gateway: return `202 Accepted` with a job ID, or stream results.
+
+### Versioning, releases and traffic shifting
+
+- **Versioning** in the path (`/v1/orders`), a header, or a media type. Path versions are easiest to route and to see in logs.
+- **Canary and blue-green:** route 1% of traffic, or only internal users (by header or consumer), to the new version, watch error rates and latency, then shift the rest.
+- **Deprecation:** the gateway knows which consumers still call old versions. Use `Deprecation` and `Sunset` headers and contact those consumers before turning a version off.
+
+### Security checklist
+
+- TLS everywhere; mTLS or signed internal tokens from gateway to services.
+- Authenticate every route by default; make "public" an explicit exception.
+- Validate request size, content type and, where possible, the request against the OpenAPI schema.
+- Do **object-level authorization in services** (is this user allowed to see order 42?). The gateway cannot know that, and broken object-level authorization is number one in the OWASP API Security Top 10 (2023).
+- Strip internal headers from client requests (a client must not be able to send `X-User-Id` itself).
+- Keep an **inventory** of every exposed API and version; forgotten "shadow" and old APIs are a common breach path.
+
+<Callout type="production">
+What to monitor: requests per second and error rate per route and per consumer, gateway-added latency (total time minus upstream time), upstream latency percentiles, 401/403/429 counts (a jump in 401s often means a key rotation problem; in 429s, a misbehaving client or a limit set too low), rate-limit store latency and errors, connection pool usage, configuration version per replica, and certificate and JWKS key expiry dates.
+</Callout>
+
+## Flavors and vendors <Level of="intermediate" />
+
+| Product | Type | Notes |
+|---|---|---|
+| **Kong Gateway** | Open-source core + Enterprise + Konnect (SaaS control plane) | Nginx/OpenResty and Lua, large plugin ecosystem, AI Gateway; 3.15 in July 2026 |
+| **Apache APISIX** | Open source (Apache Foundation) | OpenResty plus etcd; dynamic config without reloads |
+| **Envoy Gateway / Envoy-based** | Open source and commercial (Solo.io Gloo, Tetrate, Istio ingress) | Kubernetes Gateway API native; Envoy AI Gateway for LLM traffic |
+| **Tyk** | Open source + commercial | Written in Go; GraphQL support |
+| **KrakenD** | Open source + Enterprise | Go, stateless, strong at aggregating several backend calls into one response |
+| **Spring Cloud Gateway** | Open source (VMware Tanzu / Broadcom) | Java, WebFlux or Web MVC; the choice of Spring teams |
+| **Netflix Zuul 2** | Open source | Java on Netty; mostly used inside Netflix today |
+| **AWS API Gateway** | Managed | REST, HTTP and WebSocket APIs; tight Lambda and IAM integration |
+| **Azure API Management** | Managed (plus self-hosted gateway) | Full API management with developer portal |
+| **Google Apigee** | Managed, hybrid | API management, analytics and monetization; Leader in Gartner's 2025 Magic Quadrant |
+| **IBM API Connect, webMethods** | Enterprise API management | Common in banks and large enterprises |
+| **MuleSoft Anypoint** (Salesforce) | Integration + API management | Popular where integration with SaaS and legacy systems matters |
+| **Traefik Hub**, **Zuplo**, **Cloudflare API Shield** | Cloud-native and edge gateways | Kubernetes-first or edge-deployed APIs |
+| **Apollo Router**, **GraphQL Mesh** | GraphQL gateways | Federate many GraphQL subgraphs into one graph |
+| **LiteLLM, Portkey, Kong AI Gateway, Envoy AI Gateway** | AI gateways | Route between LLM providers, token-based limits and cost tracking, prompt and response guards, MCP tool access control |
+
+## Real-world problems and incidents <Level of="expert" />
+
+<Incident title="Optus: an API endpoint that required no authentication" when="September 2022">
+Attackers retrieved personal data on about 9.8 million current and former customers of the Australian telecom Optus. Public reporting describes an internet-facing API endpoint that did not require authentication and used sequential customer identifiers, so records could be fetched one by one. Lesson: authentication must be on by default for every route, identifiers should not be guessable, and the gateway should alert on one client walking through IDs, even slowly.
+</Incident>
+
+<Incident title="T-Mobile: 37 million accounts through an abused API" when="Discovered January 2023">
+T-Mobile US disclosed that an attacker had used one of its APIs since late November 2022 to pull names, addresses, phone numbers and dates of birth for about 37 million accounts, for over a month before detection. Lesson: per-consumer analytics and anomaly detection at the gateway (volume per key, unusual fields, unusual access patterns) matter as much as authentication; an inventory of what each API returns limits the damage.
+</Incident>
+
+<Incident title="A bad configuration file reaches every proxy" when="Cloudflare, 18 November 2025">
+A generated feature file used by Cloudflare's bot management doubled in size and was propagated to its edge proxies within minutes. The core proxy code had a size limit, failed, and returned errors for a large share of traffic for about three hours, with full recovery after about six. Lesson: a gateway's configuration is code. Validate generated config, roll it out gradually, make the data plane reject bad config and keep running on the last good one.
+</Incident>
+
+<Incident title="Rate-limit store outage takes down the API" when="recurring">
+A team uses Redis for rate limiting with "deny on error". During a Redis failover lasting 20 seconds, every request is rejected with `429` or `500`, although all services are healthy. Lesson: decide fail-open or fail-closed per policy; keep a local fallback limit; put the store's latency on your dashboards.
+</Incident>
+
+<Incident title="Retry storms through the gateway" when="recurring">
+A downstream service slows down. The gateway retries timed-out requests twice, clients retry three times, and the service's own HTTP client retries too. The slow service now receives many times its normal load and cannot recover. Lesson: retry at one layer only, retry idempotent requests only, use retry budgets, exponential backoff with jitter, and circuit breakers.
+</Incident>
+
+<Incident title="Blocking call on a reactive gateway's event loop" when="recurring in Java gateways">
+A custom Spring Cloud Gateway filter looks up API keys with a blocking JDBC call. Under load, the few Netty event-loop threads spend their time waiting for the database, and latency for **all** routes jumps from milliseconds to seconds while CPU stays low. Lesson: keep gateway filters non-blocking (reactive drivers, caches), test with BlockHound, or use the Web MVC variant with virtual threads.
+</Incident>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'One place for authentication, rate limits, logging and TLS instead of every service doing it differently',
+    'Clients see a stable API while services are split, moved, versioned and scaled behind it',
+    'Central visibility of who calls what, and a single switch to block abusive consumers',
+    'Enables canary releases, versioning and deprecation by consumer',
+    'Managed gateways and developer portals make it easy to expose APIs to partners',
+  ]}
+  cons={[
+    'Every request pays its latency and CPU; remote checks (auth, Redis) add network round trips',
+    'A shared critical dependency: a bad config or outage affects every API at once',
+    'Risk of becoming a new ESB, full of business logic that every team must wait for',
+    'Distributed rate limiting and caching are harder than they look',
+    'Managed gateways impose limits (timeouts, payload sizes) and can be expensive at high volume',
+  ]}
+/>
+
+## Alternatives and comparisons
+
+| Option | What it does | Choose it when |
+|---|---|---|
+| **No gateway** (services exposed via load balancer) | Each service handles auth and limits itself | Very few services, one team, internal only |
+| **Reverse proxy** (Nginx, HAProxy) | Routing, TLS, basic limits | You need routing but not per-consumer policies or a developer portal |
+| **API gateway** | Per-route and per-consumer policies at the edge | Multiple services and clients, external or partner APIs |
+| **Backend for frontend** | Client-specific aggregation and shaping | Very different needs between web, mobile and partners |
+| **GraphQL federation** | One graph over many services | Clients need flexible queries across domains |
+| **Service mesh** | mTLS, retries and policies between services | Many services talking to each other; complements a gateway at the edge |
+| **Full API management** | Gateway + portal + analytics + monetization | APIs are a product for external developers |
+
+## Market today and the future
+
+- **API management is a mature, consolidated market.** Gartner's Magic Quadrant for API Management named Google (Apigee) and IBM among the Leaders in 2025, and Kong a Leader for the seventh consecutive year in 2026. The big clouds bundle their own gateways, and acquisitions (Apigee by Google, MuleSoft by Salesforce, webMethods by IBM) made API management part of larger platforms.
+- **Kubernetes Gateway API is the standard for routing in clusters.** With v1.6 (June 2026) and the retirement of the community ingress-nginx controller in March 2026, gateways increasingly implement Gateway API resources (`Gateway`, `HTTPRoute`, `GRPCRoute`, `TCPRoute`) instead of vendor-specific configuration.
+- **Envoy is the common engine** under many new gateways and meshes, with xDS for dynamic configuration and WebAssembly for plugins.
+- **AI gateways are the fastest-growing category.** LLM traffic needs limits in tokens instead of requests, cost tracking per team, routing and fallback between model providers, caching of prompts, and guards against prompt injection and data leaks. Agent traffic through MCP adds a need for tool-level authorization.
+- **API security is moving into the gateway.** Breaches like Optus and T-Mobile were API logic and inventory failures, so vendors add schema validation, discovery of unknown APIs, and behavior-based anomaly detection.
+- **The gateway stays thin.** The lesson from the ESB era holds: keep cross-cutting policies in the gateway, and business logic in services.
+
+## References
+
+- [Kong Gateway 3.15 release (July 2026)](https://konghq.com/blog/product-releases/kong-api-gateway-3-15) and [Kong Gateway changelog](https://developer.konghq.com/gateway/changelog/)
+- [Kong named a Leader in the 2026 Gartner Magic Quadrant for API Management](https://konghq.com/company/press-room/press-release/kong-named-a-leader-in-the-gartner-magic-quadrant-for-api-management-for-the-seventh-consecutive-year) and [Apigee a Leader in 2025](https://cloud.google.com/blog/products/ai-machine-learning/apigee-a-leader-in-2025-gartner-api-management-magic-quadrant)
+- [Amazon API Gateway quotas](https://docs.aws.amazon.com/apigateway/latest/developerguide/limits.html), [REST API quotas](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-execution-service-limits-table) and [integration timeout increase (June 2024)](https://aws.amazon.com/about-aws/whats-new/2024/06/amazon-api-gateway-integration-timeout-limit-29-seconds)
+- [Spring Cloud Gateway reference: Server WebFlux](https://docs.spring.io/spring-cloud-gateway/reference/spring-cloud-gateway-server-webflux.html) and [Server Web MVC](https://docs.spring.io/spring-cloud-gateway/reference/spring-cloud-gateway-server-webmvc.html)
+- [Kubernetes Gateway API v1.6 (Aug 2026)](https://kubernetes.io/blog/2026/08/03/gateway-api-v1-6-release/) and [Ingress NGINX retirement](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/)
+- [Netflix: Zuul 2, the journey to asynchronous, non-blocking systems](https://medium.com/netflix-techblog/zuul-2-the-netflix-journey-to-asynchronous-non-blocking-systems-45947377fb5c)
+- [RFC 7519: JSON Web Token](https://www.rfc-editor.org/rfc/rfc7519), [RFC 7662: OAuth 2.0 Token Introspection](https://www.rfc-editor.org/rfc/rfc7662) and [RFC 6585: 429 Too Many Requests](https://www.rfc-editor.org/rfc/rfc6585)
+- [OWASP API Security Top 10 (2023)](https://owasp.org/API-Security/editions/2023/en/0x11-t10/)
+- [2022 Optus data breach (overview and sources)](https://en.wikipedia.org/wiki/2022_Optus_data_breach) and [KrebsOnSecurity: T-Mobile breach of 37 million accounts](https://krebsonsecurity.com/2023/01/new-t-mobile-breach-affects-37-million-accounts/)
+- [Cloudflare outage on 18 November 2025](https://blog.cloudflare.com/18-november-2025-outage/)
+- [Experiment code and raw results for this topic](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/api-gateway)
