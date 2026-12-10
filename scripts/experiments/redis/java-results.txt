@@ -1,0 +1,8 @@
+Java 21.0.13.1, Jedis 8.0.2, Lettuce 7.8.0, 2 CPUs visible
+Jedis, 1 thread, one GET per round trip                        29,384 GET/s
+Jedis pool (default max 8 connections), 64 threads            107,006 GET/s
+Jedis pool (max 64 connections), 64 threads                   125,128 GET/s
+Jedis, 1 thread, pipeline of 100 GETs                         980,720 GET/s
+Lettuce sync, 1 thread                                         15,426 GET/s
+Lettuce sync, 64 threads sharing ONE connection               113,064 GET/s
+Lettuce async, 1 thread, 100 GETs in flight                   183,388 GET/s
