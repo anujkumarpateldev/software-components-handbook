@@ -5,7 +5,7 @@
 import { useEffect, useId, useState, type ReactNode } from 'react';
 import { ortho } from '../SystemMap';
 
-export type LegendItem = 'thread' | 'queue' | 'setting' | 'held' | 'tomcat' | 'yours' | 'req' | 'res' | 'idle' | 'heavy' | 'sleep' | 'waiting' | 'work' | 'queued' | 'config';
+export type LegendItem = 'thread' | 'queue' | 'setting' | 'held' | 'tomcat' | 'yours' | 'req' | 'res' | 'idle' | 'heavy' | 'sleep' | 'waiting' | 'work' | 'queued' | 'config' | 'others';
 
 export type Pt = [number, number];
 
@@ -113,6 +113,7 @@ export function Legend({ x, y, ids, items }: { x: number; y: number; ids: Ids; i
     if (it === 'work') g(<rect x={0} y={-7} width={24} height={14} rx={3} className="fx-bar tomcat" />, 'worker busy', 24);
     if (it === 'queued') g(<rect x={0} y={-7} width={24} height={14} rx={3} fill={`url(#${ids.hatch})`} className="fx-sw-held" />, 'ready, waiting for the worker', 24);
     if (it === 'config') g(<rect x={0} y={-7} width={24} height={14} rx={7} className="fx-sw-pill" />, 'setting', 24);
+    if (it === 'others') g(<rect x={0} y={-7} width={24} height={14} rx={3} className="fx-bar infra" />, 'serving other requests', 24);
     if (it === 'heavy') g(<rect x={0} y={-7} width={24} height={14} rx={3} className="fx-bar heavy" />, 'CPU-heavy, others wait', 24);
     if (it === 'sleep') g(<rect x={0} y={-7} width={24} height={14} rx={3} className="fx-bar sleep" />, 'asleep in epoll_wait', 24);
     if (it === 'waiting') g(<rect x={0} y={-7} width={24} height={14} rx={3} className="fx-bar parked" />, 'waiting, no CPU', 24);
