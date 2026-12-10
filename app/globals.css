@@ -414,3 +414,9 @@ path.fx-head.res { fill: var(--good); }
 .fx-bracket-t { font: 800 12.5px var(--font); fill: var(--accent); }
 .fx-card rect { fill: color-mix(in srgb, var(--accent) 6%, var(--card)); stroke: color-mix(in srgb, var(--accent) 30%, var(--line)); }
 .fx-card-t { font: 600 13px var(--font); fill: var(--fg2); }
+.fx-bar.serve { fill: color-mix(in srgb, var(--accent) 30%, var(--card)); }
+.fx-bar.heavy { fill: color-mix(in srgb, var(--bad) 30%, var(--card)); stroke: color-mix(in srgb, var(--bad) 60%, transparent); }
+.fx-bar.sleep { fill: var(--panel); stroke: var(--line2); }
+.fx-station rect { fill: color-mix(in srgb, var(--accent) 10%, var(--card)); stroke: var(--accent); stroke-width: 1.4; }
+.fx-station text { font: 700 11.5px var(--mono); fill: var(--fg); }
+.fx-guide { stroke: var(--line2); stroke-width: 1; stroke-dasharray: 2 4; }

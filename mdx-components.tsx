@@ -4,11 +4,12 @@ import { Callout, CostBars, DeepDive, Incident, Level, ProsCons } from '@/compon
 import DiagramTabs from '@/components/DiagramTabs';
 import SystemMap from '@/components/SystemMap';
 import { TomcatAnatomy, TomcatTimeline } from '@/components/figures/TomcatInternals';
+import { NginxAnatomy, NginxTimeline } from '@/components/figures/NginxInternals';
 
 // Components available in every MDX topic without importing them.
 const components: MDXComponents = {
   StepDiagram, DiagramTabs, Callout, CostBars, DeepDive, Incident, Level, ProsCons, SystemMap,
-  TomcatAnatomy, TomcatTimeline,
+  TomcatAnatomy, TomcatTimeline, NginxAnatomy, NginxTimeline,
 };
 
 export function useMDXComponents(): MDXComponents {
