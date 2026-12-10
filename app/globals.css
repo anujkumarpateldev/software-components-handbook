@@ -282,3 +282,135 @@ a.card:hover { transform: translateY(-2px); box-shadow: 0 6px 0 var(--shadow); }
 /* Wide tables scroll inside themselves on small screens instead of widening the page
    (a wider page also pushes fixed elements like the read-aloud player off screen). */
 @media (max-width: 860px) { .prose table { display: block; overflow-x: auto; } }
+
+/* System map ("where it sits") */
+.system-map .diagram-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.sm-caption { font-size: 12.5px; font-weight: 600; color: var(--muted); }
+.sm-box { fill: var(--card); stroke: var(--line2); stroke-width: 1.5; }
+.sm-shadow { fill: var(--panel); stroke: var(--line2); stroke-width: 1.2; }
+.sm-label { font: 800 14px var(--font); fill: var(--fg); }
+.sm-sub { font: 600 11px var(--font); fill: var(--muted); }
+.sm-node { transition: opacity .2s; }
+.sm-node.dim { opacity: .55; }
+.sm-node.on .sm-box { fill: var(--accent); stroke: var(--accent); }
+.sm-node.on .sm-shadow { fill: color-mix(in srgb, var(--accent) 35%, var(--card)); stroke: var(--accent); }
+.sm-node.on .sm-label, .sm-node.on .sm-sub { fill: #fff; }
+.sm-glow { fill: none; stroke: color-mix(in srgb, var(--accent) 40%, transparent); stroke-width: 6; }
+.sm-rep { fill: var(--fg); }
+.sm-rep-t { font: 800 11px var(--font); fill: var(--bg); }
+a:hover .sm-node:not(.on) .sm-box { stroke: var(--accent); }
+.sm-path { fill: none; stroke: var(--line2); stroke-width: 2; }
+.sm-path.dashed { stroke-dasharray: 5 5; }
+.sm-edge.on .sm-path { stroke: var(--accent); stroke-width: 2.6; }
+.sm-arrowhead { fill: var(--line2); }
+.sm-arrowhead.on { fill: var(--accent); }
+.sm-elabel { font: 700 11px var(--font); fill: var(--muted); paint-order: stroke; stroke: var(--card); stroke-width: 4px; }
+.sm-edge.on .sm-elabel { fill: var(--accent); }
+.sm-step { fill: var(--card); stroke: var(--line2); stroke-width: 1.5; }
+.sm-step-t { font: 800 11px var(--font); fill: var(--muted); }
+.sm-edge.on .sm-step { fill: var(--accent); stroke: var(--accent); }
+.sm-edge.on .sm-step-t { fill: #fff; }
+.sm-zone { fill: color-mix(in srgb, var(--panel) 60%, transparent); stroke: var(--line2); stroke-width: 1.2; stroke-dasharray: 6 5; }
+.sm-zone.cloud { fill: color-mix(in srgb, var(--blue) 5%, transparent); stroke: color-mix(in srgb, var(--blue) 45%, var(--line2)); }
+.sm-zone.k8s { fill: color-mix(in srgb, var(--good) 6%, transparent); stroke: color-mix(in srgb, var(--good) 50%, var(--line2)); }
+.sm-zone-t { font: 800 11px var(--font); letter-spacing: .08em; fill: var(--muted); }
+.sm-zone-t.small { font-size: 10px; }
+.sm-col { font: 800 10.5px var(--font); letter-spacing: .1em; fill: var(--muted); }
+.sm-tier { fill: color-mix(in srgb, var(--panel) 45%, transparent); }
+.sm-tier.alt { fill: color-mix(in srgb, var(--panel) 85%, transparent); }
+.sm-tier-t { font: 800 12.5px var(--font); fill: var(--fg2); }
+.sm-role { margin-top: 10px; padding: 14px 16px; border-radius: 14px; background: color-mix(in srgb, var(--accent) 8%, var(--card)); border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line)); }
+.sm-role-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 4px; }
+.sm-pin { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 25%, transparent); }
+.sm-role-tag { font-size: 12px; font-weight: 800; color: var(--accent); }
+.sm-role ul { margin: 4px 0 0; padding-left: 20px; font-size: 14.5px; }
+.sm-role li { margin: 2px 0; }
+
+/* Internals figures (components/figures) */
+.fx-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.fx-head button { flex: none; }
+.fx-scroll { overflow-x: auto; }
+.fx-full { position: fixed; inset: 12px; z-index: 100; margin: 0; overflow: auto; box-shadow: 0 20px 60px rgba(0, 0, 0, .35); }
+.fx-full svg { min-width: 1280px; }
+.fx-zone { fill: color-mix(in srgb, var(--panel) 55%, transparent); stroke: var(--line2); stroke-width: 1.2; stroke-dasharray: 6 5; }
+.fx-zone.os { fill: color-mix(in srgb, var(--fg) 4%, var(--panel)); }
+.fx-zone.jvm { fill: color-mix(in srgb, var(--accent) 4%, transparent); stroke: color-mix(in srgb, var(--accent) 40%, var(--line2)); }
+.fx-zone.sub { fill: color-mix(in srgb, var(--card) 70%, transparent); stroke-dasharray: none; }
+.fx-zone-t { font: 800 11.5px var(--font); letter-spacing: .08em; fill: var(--muted); }
+.fx-zone-t.small { font-size: 10.5px; }
+.fx-box { fill: var(--card); stroke: var(--line2); stroke-width: 1.5; }
+.fx-part.os .fx-box { fill: var(--bg); }
+.fx-part.thread .fx-box { stroke: var(--accent); stroke-width: 2.2; }
+.fx-part.queue .fx-box { stroke: var(--blue); stroke-width: 1.8; }
+.fx-part.ctr .fx-box { fill: color-mix(in srgb, var(--accent) 3%, var(--card)); stroke: color-mix(in srgb, var(--accent) 30%, var(--line2)); }
+.fx-part.yours .fx-box { fill: color-mix(in srgb, var(--blue) 12%, var(--card)); stroke: color-mix(in srgb, var(--blue) 55%, var(--line2)); }
+.fx-part.yours .fx-title { font-size: 14px; }
+.fx-part.yours .fx-title { transform: translateY(5px); }
+.fx-title { font: 800 15px var(--font); fill: var(--fg); }
+.fx-sub { font: 600 12px var(--font); fill: var(--muted); }
+.fx-sub.small { font-size: 10.5px; }
+.fx-mono { font: 600 11px var(--mono); fill: var(--fg2); }
+.fx-mono.muted, .fx-mono.dur { fill: var(--muted); }
+.fx-mono.dur { font-size: 10.5px; }
+.fx-pill rect { fill: color-mix(in srgb, var(--warn) 12%, var(--card)); stroke: color-mix(in srgb, var(--warn) 60%, var(--line2)); }
+.fx-pill text { font: 700 11px var(--mono); fill: var(--warn); }
+.fx-chip rect { fill: var(--accent); }
+.fx-chip text { font: 800 10.5px var(--font); fill: #fff; }
+.fx-slot { fill: var(--card); stroke: var(--blue); stroke-width: 1.2; }
+.fx-slot.full { fill: color-mix(in srgb, var(--blue) 55%, var(--card)); }
+.fx-dot { fill: var(--panel); stroke: color-mix(in srgb, var(--muted) 60%, transparent); stroke-width: 1.2; }
+.fx-dot.ready { fill: var(--accent); stroke: var(--accent); }
+.fx-buf { fill: var(--panel); stroke: var(--line2); }
+.fx-buf.full { fill: color-mix(in srgb, var(--accent) 55%, var(--card)); stroke: none; }
+.fx-buf.full.res { fill: color-mix(in srgb, var(--good) 60%, var(--card)); }
+.fx-lane-bar { fill: var(--panel); stroke: var(--line2); }
+.fx-lane.busy .fx-lane-bar { fill: color-mix(in srgb, var(--fg) 35%, var(--card)); stroke: none; }
+.fx-lane.held .fx-lane-bar { stroke: color-mix(in srgb, var(--bad) 50%, transparent); }
+.fx-lane.mine .fx-lane-bar { fill: var(--accent); stroke: none; }
+.fx-lane.mine .lane { fill: var(--accent); font-weight: 800; }
+.fx-hatch-bg { fill: color-mix(in srgb, var(--bad) 9%, var(--card)); }
+.fx-hatch-line { stroke: color-mix(in srgb, var(--bad) 55%, transparent); stroke-width: 3; }
+.fx-edge path { fill: none; stroke-width: 2.4; }
+.fx-edge.req path { stroke: var(--accent); }
+.fx-edge.res path { stroke: var(--good); }
+.fx-edge.idle path { stroke: var(--muted); stroke-dasharray: 5 4; stroke-width: 2; }
+path.fx-head { fill: var(--muted); }
+path.fx-head.req { fill: var(--accent); }
+path.fx-head.res { fill: var(--good); }
+.fx-elabel { font: 700 11.5px var(--font); fill: var(--fg2); paint-order: stroke; stroke: var(--card); stroke-width: 4px; stroke-linejoin: round; }
+.fx-step circle { fill: var(--accent); }
+.fx-step.res circle { fill: var(--good); }
+.fx-step.idle circle { fill: var(--muted); }
+.fx-step text { font: 800 12px var(--font); fill: #fff; }
+.fx-zoom { fill: color-mix(in srgb, var(--accent) 6%, transparent); stroke: color-mix(in srgb, var(--accent) 35%, transparent); stroke-dasharray: 4 4; }
+.fx-bar { stroke: none; }
+.fx-bar.tomcat { fill: color-mix(in srgb, var(--accent) 30%, var(--card)); }
+.fx-bar.yours { fill: color-mix(in srgb, var(--blue) 25%, var(--card)); }
+.fx-bar.held { stroke: color-mix(in srgb, var(--bad) 45%, transparent); }
+.fx-bar.infra { fill: color-mix(in srgb, var(--fg) 12%, var(--card)); }
+.fx-bar.net { fill: color-mix(in srgb, var(--accent) 14%, var(--card)); stroke: color-mix(in srgb, var(--accent) 50%, transparent); }
+.fx-bar.net.res { fill: color-mix(in srgb, var(--good) 22%, var(--card)); stroke: color-mix(in srgb, var(--good) 55%, transparent); }
+.fx-bar.db { fill: color-mix(in srgb, var(--good) 25%, var(--card)); }
+.fx-bar.parked { fill: var(--card); stroke: var(--muted); stroke-dasharray: 4 3; }
+.fx-seg rect { stroke: var(--card); stroke-width: 2; }
+.fx-seg-frame { fill: none; stroke: var(--accent); stroke-width: 2; }
+.fx-seg-t { font: 800 12.5px var(--font); fill: var(--fg); paint-order: stroke; stroke: var(--card); stroke-width: 3px; }
+.fx-bar-t { font: 700 11px var(--font); fill: var(--fg); paint-order: stroke; stroke: color-mix(in srgb, var(--card) 70%, transparent); stroke-width: 3px; }
+.fx-note { font: 600 13px var(--font); fill: var(--fg2); }
+.fx-legend { font: 700 11.5px var(--font); fill: var(--muted); }
+.fx-sw-thread { fill: var(--card); stroke: var(--accent); stroke-width: 2; }
+.fx-sw-pill { fill: color-mix(in srgb, var(--warn) 12%, var(--card)); stroke: color-mix(in srgb, var(--warn) 60%, var(--line2)); }
+.fx-sw-held { stroke: color-mix(in srgb, var(--bad) 45%, transparent); }
+.fx-sw-line { fill: none; stroke-width: 2.4; }
+.fx-sw-line.req { stroke: var(--accent); } .fx-sw-line.res { stroke: var(--good); }
+.fx-sw-line.idle { stroke: var(--muted); stroke-dasharray: 5 4; }
+.fx-row { fill: color-mix(in srgb, var(--panel) 35%, transparent); }
+.fx-row.alt { fill: color-mix(in srgb, var(--panel) 80%, transparent); }
+.fx-row.worker { fill: color-mix(in srgb, var(--accent) 7%, var(--card)); }
+.fx-row-t { font: 800 13.5px var(--font); fill: var(--fg); }
+.fx-gap { fill: var(--card); }
+.fx-zig { fill: none; stroke: var(--muted); stroke-width: 1.5; }
+.fx-bracket { fill: none; stroke: var(--accent); stroke-width: 2; }
+.fx-bracket-t { font: 800 12.5px var(--font); fill: var(--accent); }
+.fx-card rect { fill: color-mix(in srgb, var(--accent) 6%, var(--card)); stroke: color-mix(in srgb, var(--accent) 30%, var(--line)); }
+.fx-card-t { font: 600 13px var(--font); fill: var(--fg2); }

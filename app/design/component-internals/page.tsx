@@ -1,0 +1,16 @@
+import { TomcatAnatomy, TomcatTimeline } from '@/components/figures/TomcatInternals';
+
+// Design preview for the "how it works inside" figures. Not linked from navigation.
+export const metadata = { title: 'Component internals figures · Components Handbook' };
+
+export default function ComponentInternalsPreview() {
+  return (
+    <div className="prose" style={{ maxWidth: 1360, margin: '0 auto', padding: '24px 20px 80px' }}>
+      <h1>Component internals figures</h1>
+      <h2 id="sample-1">Sample 1: anatomy</h2>
+      <TomcatAnatomy />
+      <h2 id="sample-2">Sample 2: thread timeline</h2>
+      <TomcatTimeline />
+    </div>
+  );
+}

@@ -16,6 +16,15 @@ Early web sites used **DNS round robin**: publish several IP addresses for one n
 
 ## Mental model and architecture <Level of="beginner" />
 
+<SystemMap variant="stack" highlight={['lb']} title="Load balancer in a real system" role={{
+  title: 'Load balancers in ShopNow',
+  points: [
+    'The cloud L4 load balancer is the public entry point for /api traffic after the CDN',
+    'Spreads TCP connections across the Nginx replicas in each availability zone and skips unhealthy ones',
+    'Further in, Nginx and the gateway balance HTTP requests across the service replicas (L7)',
+  ],
+}} />
+
 Think of a supermarket with many checkout lanes and a person at the entrance pointing each customer to a lane:
 
 - **The algorithm** is how they choose: next lane in turn, shortest queue, or "loyalty card holders always go to lane 3" (hashing).
