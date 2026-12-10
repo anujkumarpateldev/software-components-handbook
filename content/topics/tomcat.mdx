@@ -22,6 +22,15 @@ Tomcat 10.0 moved from `javax.servlet` to `jakarta.servlet` after Java EE moved 
 
 ## Mental model and architecture <Level of="beginner" />
 
+<SystemMap variant="stack" highlight={['orders', 'users', 'payments']} title="Tomcat in a real system" role={{
+  title: 'Tomcat in ShopNow',
+  points: [
+    'Runs inside every Spring Boot service: Orders, Users and Payments, 3 replicas each',
+    'Each replica has 200 worker threads by default, and a slow database call holds one for its whole duration',
+    'Sits behind Nginx and the gateway, so it never talks to slow mobile clients directly',
+  ],
+}} />
+
 Think of Tomcat as a restaurant:
 
 - The **Acceptor** is the door person who lets guests in and seats them.
@@ -60,6 +69,10 @@ The configuration in `server.xml` mirrors this structure:
 | **Valve** | An interceptor at any level: access logs, authentication, `RemoteIpValve` |
 
 ## How it works, step by step <Level of="intermediate" />
+
+The whole path in one picture first. A connection is accepted by **one Acceptor thread**, parked in **one Poller thread** while it is idle, and only gets a **worker thread** when bytes arrive. That worker then carries the request all the way through Catalina and your code and writes the response. Use **Full size** to see it larger.
+
+<TomcatAnatomy />
 
 Three views of the same request: how the **NIO connector** moves a connection between threads, how the **TLS handshake** fits into that, and how the request travels **through the container** to your code.
 
@@ -340,6 +353,33 @@ With the default 200 threads the numbers scale: 200 slow phones on a bad network
 - Use upstream `keepalive` with `proxy_http_version 1.1` and an empty `Connection` header, or Nginx opens a new connection to Tomcat for every request.
 
 **The alternatives are complementary.** Virtual threads remove the thread-exhaustion problem inside Tomcat, but not TLS cost, static file serving, HTTP/3, buffering against huge or malicious bodies, or multi-instance load balancing. In Kubernetes, the "Nginx" role is usually played by the ingress controller or cloud load balancer.
+
+</DeepDive>
+
+<DeepDive title="Where does a request's time go, and what really limits Tomcat?" question="The database got slower, CPU dropped to 27%, yet throughput fell and latency doubled. Why does an idle server get slower?">
+
+A worker thread is held from the moment the Poller hands it the socket until the response is written. **Waiting counts**: while your code waits for JDBC, the thread uses no CPU but serves no one else. The timeline shows one request on a keep-alive connection, then an idle gap, then a second request.
+
+<TomcatTimeline />
+
+**A measured experiment.** Spring Boot 4.2.0 with embedded Tomcat 11.0.27 on Java 21, all defaults (200 threads), pinned to 2 vCPUs of a Xeon @ 2.10 GHz; `wrk` on the other 2. `GET /orders/42` returns a small JSON order after a wait that stands in for a blocking database call. A filter measures the worker's CPU time with `ThreadMXBean`, and process CPU comes from `/proc` ([code in the repo](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/tomcat-internals)).
+
+<CostBars unit="req/s" rows={[
+  { label: 'No database wait, 50 connections', value: 38338, tone: 'good', note: 'CPU-bound: 44 µs of CPU per request, 83% of 2 cores' },
+  { label: '4 ms wait, 50 connections', value: 10883, note: 'limited by the 50 clients, each 4.5 ms per request' },
+  { label: '4 ms wait, 400 connections', value: 28842, tone: 'good', note: 'all 200 threads used, CPU 93%: CPU is the limit' },
+  { label: '40 ms wait, 400 connections', value: 4910, tone: 'bad', note: 'all 200 threads waiting, CPU 27%: threads are the limit' },
+  { label: '40 ms wait, 1,000 connections', value: 4916, tone: 'bad', note: 'same throughput, p50 latency 213 ms instead of 82 ms' },
+]} />
+
+The ceiling is simple arithmetic: **throughput ≤ maxThreads ÷ time each request holds a thread**. With a 40 ms query that is 200 ÷ 40.5 ms ≈ 4,940 requests per second, and the measured 4,910 is right on it. More clients do not add throughput; they wait for a free worker in the task queue, so latency grows instead (82 ms at 400 connections, 213 ms at 1,000).
+
+**Idle connections are cheap.** With 5,000 idle keep-alive connections open, Tomcat reported `connectionCount` 5,002, but still 200 worker threads and 212 JVM threads in total. Resident memory grew by 64 MB, about 13 KB per connection. The Poller watches them all with one `epoll` set until `keepAliveTimeout` (60 s in Spring Boot) closes them.
+
+**What it means in production:**
+- Watch `tomcat.threads.busy` against `tomcat.threads.config.max` in Micrometer (Spring Boot needs `server.tomcat.mbeanregistry.enabled=true` for these). Busy threads at the maximum with low CPU means threads are waiting, usually on a database, a remote call or a slow client.
+- Raising `maxThreads` only helps if what they wait on can take more load. Doubling threads against a saturated database pool just moves the queue to Hikari.
+- Virtual threads (`spring.threads.virtual.enabled=true`) remove the thread ceiling for blocking calls, but not the database's limits: the connection pool becomes the new `maxThreads`.
 
 </DeepDive>
 

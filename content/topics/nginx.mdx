@@ -54,6 +54,15 @@ Large sites adopted it early (WordPress.com, Dropbox, Netflix's Open Connect vid
 
 ## Mental model and architecture <Level of="beginner" />
 
+<SystemMap variant="stack" highlight={['nginx']} title="Nginx in a real system" role={{
+  title: 'Nginx in ShopNow',
+  points: [
+    'Terminates TLS for api.shop.com and serves the static checkout assets',
+    'Buffers slow mobile uploads so Tomcat threads are never held by the network',
+    'Runs as 2 replicas behind the cloud L4 load balancer, one per availability zone',
+  ],
+}} />
+
 Compare two restaurants:
 
 - **Apache prefork / thread-per-request** has **one waiter per table**. While a guest reads the menu for ten minutes, their waiter stands there. 1,000 tables need 1,000 waiters.

@@ -1,0 +1,10 @@
+settings {'maxThreads': 200, 'maxConnections': 8192, 'acceptCount': 100, 'connectionTimeout': 60000, 'keepAliveTimeout': 60000, 'maxKeepAliveRequests': 100, 'tomcatVersion': '11.0.27.0', 'javaVersion': '21.0.13.1'}
+warm-up {'dbMs': 0, 'connections': 50, 'req/s': 38635, 'p50 ms': 1.18, 'p99 ms': 4.43, 'process CPU per request us': 42.9, 'CPU used of 2 cores %': 83, 'servlet CPU us (avg)': 12.8, 'servlet wall ms (avg)': 0.021, 'worker threads': 53}
+{"dbMs": 0, "connections": 50, "req/s": 38338, "p50 ms": 1.19, "p99 ms": 4.34, "process CPU per request us": 43.6, "CPU used of 2 cores %": 83, "servlet CPU us (avg)": 13.1, "servlet wall ms (avg)": 0.02, "worker threads": 53}
+{"dbMs": 4, "connections": 1, "req/s": 218, "p50 ms": 4.51, "p99 ms": 6.13, "process CPU per request us": 295.8, "CPU used of 2 cores %": 3, "servlet CPU us (avg)": 111.9, "servlet wall ms (avg)": 4.246, "worker threads": 53}
+{"dbMs": 4, "connections": 50, "req/s": 10883, "p50 ms": 4.46, "p99 ms": 6.73, "process CPU per request us": 93.4, "CPU used of 2 cores %": 51, "servlet CPU us (avg)": 35.3, "servlet wall ms (avg)": 4.271, "worker threads": 53}
+{"dbMs": 4, "connections": 400, "req/s": 28842, "p50 ms": 13.06, "p99 ms": 32.6, "process CPU per request us": 64.8, "CPU used of 2 cores %": 93, "servlet CPU us (avg)": 26.1, "servlet wall ms (avg)": 5.345, "worker threads": 200}
+{"dbMs": 40, "connections": 400, "req/s": 4910, "p50 ms": 81.88, "p99 ms": 111.21, "process CPU per request us": 111.1, "CPU used of 2 cores %": 27, "servlet CPU us (avg)": 48.3, "servlet wall ms (avg)": 40.455, "worker threads": 200}
+{"dbMs": 40, "connections": 1000, "req/s": 4916, "p50 ms": 213.34, "p99 ms": 225.94, "process CPU per request us": 107.3, "CPU used of 2 cores %": 26, "servlet CPU us (avg)": 46.9, "servlet wall ms (avg)": 40.353, "worker threads": 200}
+{"idle keep-alive connections": 0, "Tomcat connectionCount": 2, "worker threads": 200, "busy workers": 1, "JVM threads": 212, "RSS MB": 557}
+{"idle keep-alive connections": 5000, "Tomcat connectionCount": 5002, "worker threads": 200, "busy workers": 1, "JVM threads": 212, "RSS MB": 621}

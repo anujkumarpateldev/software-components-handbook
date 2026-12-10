@@ -349,7 +349,7 @@ export function TomcatTimeline() {
     return d;
   };
   return (
-    <Frame title="Who holds the request, and when" caption="Tomcat 11 · one GET /orders/42 · example timings, not to scale">
+    <Frame title="Who holds the request, and when" caption="Spring Boot 4.2 · Tomcat 11 · measured · not to scale">
       <svg viewBox="0 0 1320 600" role="img" aria-label="Timeline of one Tomcat request across the kernel, Acceptor, Poller, worker thread and database, then an idle keep-alive gap and a second request">
         <Defs ids={ids} />
         <Legend x={430} y={18} ids={ids} items={['tomcat', 'yours', 'held', 'req', 'res', 'idle']} />
@@ -371,13 +371,13 @@ export function TomcatTimeline() {
         <Bar ids={ids} r={1} x1={250} x2={330} kind="infra" label="queue" />
         <Bar ids={ids} r={2} x1={330} x2={400} kind="infra" label="accept()" />
         <Bar ids={ids} r={3} x1={400} x2={470} kind="infra" label="readable" />
-        <Bar ids={ids} r={4} x1={470} x2={530} kind="tomcat" label="parse" dur="0.03 ms" />
-        <Bar ids={ids} r={4} x1={530} x2={590} kind="tomcat" label="valves" dur="0.02 ms" />
-        <Bar ids={ids} r={5} x1={590} x2={680} kind="yours" label="controller" dur="0.15 ms" />
+        <Bar ids={ids} r={4} x1={470} x2={530} kind="tomcat" label="parse" dur="Tomcat + JVM: 58 µs CPU" />
+        <Bar ids={ids} r={4} x1={530} x2={590} kind="tomcat" label="valves" />
+        <Bar ids={ids} r={5} x1={590} x2={680} kind="yours" label="controller" dur="your code: 35 µs CPU" />
         <Bar ids={ids} r={5} x1={680} x2={840} kind="held" label="waiting for DB" dur="4.0 ms" />
         <Bar ids={ids} r={6} x1={680} x2={840} kind="db" label="SQL query" dur="4.0 ms" />
-        <Bar ids={ids} r={5} x1={840} x2={895} kind="yours" label="JSON" dur="0.08 ms" />
-        <Bar ids={ids} r={4} x1={895} x2={950} kind="tomcat" label="write" dur="0.03 ms" />
+        <Bar ids={ids} r={5} x1={840} x2={895} kind="yours" label="JSON" />
+        <Bar ids={ids} r={4} x1={895} x2={950} kind="tomcat" label="write" />
         <Bar ids={ids} r={4} x1={950} x2={985} kind="tomcat" />
         <Bar ids={ids} r={1} x1={950} x2={1000} kind="infra" label="send" />
         <Bar ids={ids} r={0} x1={1000} x2={1050} kind="net res" label="reply" />
@@ -413,7 +413,7 @@ export function TomcatTimeline() {
         {/* request 2: same connection, a cache hit, any free worker */}
         <Bar ids={ids} r={3} x1={1110} x2={1140} kind="infra" />
         <Bar ids={ids} r={4} x1={1140} x2={1165} kind="tomcat" />
-        <Bar ids={ids} r={5} x1={1165} x2={1230} kind="yours" label="cache hit" dur="0.1 ms" />
+        <Bar ids={ids} r={5} x1={1165} x2={1230} kind="yours" label="cache hit" />
         <Bar ids={ids} r={4} x1={1230} x2={1255} kind="tomcat" />
         <Bar ids={ids} r={0} x1={1255} x2={1300} kind="net res" />
         <Hand ids={ids} x={1140} from={3} to={4} />
@@ -423,26 +423,26 @@ export function TomcatTimeline() {
 
         {/* how long the worker thread is held */}
         <path d={`M470 ${rowY(7) + 8} v8 H985 v-8`} className="fx-bracket" />
-        <text x={727} y={rowY(7) + 34} textAnchor="middle" className="fx-bracket-t">exec-7 held 4.3 ms · on CPU 0.3 ms</text>
+        <text x={727} y={rowY(7) + 34} textAnchor="middle" className="fx-bracket-t">exec-7 held 4.3 ms · on the CPU 0.09 ms</text>
         <path d={`M1140 ${rowY(7) + 8} v8 H1255 v-8`} className="fx-bracket" />
-        <text x={1197} y={rowY(7) + 34} textAnchor="middle" className="fx-bracket-t">held 0.2 ms</text>
+        <text x={1197} y={rowY(7) + 34} textAnchor="middle" className="fx-bracket-t">no DB: 0.02 ms</text>
 
         <Card x={12} title="The thread waits more than it works" lines={[
-          'exec-7 is held for 4.3 ms but uses the CPU for 0.3 ms.',
-          'About 93% of that time it only waits for the database,',
+          'exec-7 is held for 4.3 ms but is on the CPU for 0.09 ms.',
+          'For 98% of that time it only waits for the database,',
           'and a waiting thread still counts against maxThreads.',
         ]} />
         <Card x={452} title="maxThreads sets the ceiling" lines={[
-          '200 threads ÷ 4.3 ms ≈ 46,000 requests per second.',
-          'If the query slows to 40 ms: 200 ÷ 40.3 ms ≈ 5,000,',
-          'and new requests queue while the CPU sits idle.',
+          'With a 40 ms query: 200 ÷ 40.5 ms ≈ 4,940 requests/s.',
+          'Measured: 4,910 req/s while the CPU was 73% idle.',
+          '1,000 clients just queue: p50 latency 213 ms.',
         ]} />
         <Card x={892} title="Idle connections cost no thread" lines={[
-          'Between requests the socket waits in the Poller, so',
-          '8,192 keep-alive connections can share 200 threads',
-          'until keepAliveTimeout (60 s by default) closes them.',
+          'Measured with 5,000 idle keep-alive connections:',
+          'still 200 workers and 212 JVM threads, +64 MB RSS.',
+          'They wait in the Poller until keepAliveTimeout (60 s).',
         ]} />
-        <text x={12} y={588} className="fx-note">Step numbers match the anatomy picture. Request 2 may run on any free worker. Time is not to scale; each bar shows its duration.</text>
+        <text x={12} y={588} className="fx-note">Step numbers match the anatomy picture. The database call is a 4 ms wait. CPU per request = process CPU ÷ requests, at 50 connections. Request 2 may use any free worker.</text>
       </svg>
     </Frame>
   );

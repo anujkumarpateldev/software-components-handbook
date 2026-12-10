@@ -40,6 +40,15 @@ An API gateway puts **one front door** in front of all services. Cross-cutting c
 
 ## Mental model and architecture <Level of="beginner" />
 
+<SystemMap variant="stack" highlight={['gateway']} title="API gateway in a real system" role={{
+  title: 'API gateway in ShopNow',
+  points: [
+    'Checks the JWT on every /api call, with signing keys fetched from the identity provider (JWKS)',
+    'Applies per-client rate limits before a request reaches any service',
+    'Routes /orders, /users and /payments to the right Spring Boot service',
+  ],
+}} />
+
 Think of an **airport**:
 
 - **Passport control** checks who you are (authentication) and whether you may enter (authorization).

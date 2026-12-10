@@ -23,11 +23,16 @@ The problem it solves, what life looked like before it, and a short history.
 
 ## Mental model and architecture <Level of="beginner" />
 
-The big picture: the main parts and how they fit together.
+Start with `<SystemMap variant="stack" highlight={['<node id>']} title="X in a real system" role={{ title: '...', points: [...] }} />`:
+the ShopNow reference system with this component highlighted, and a role card that says what it does there.
+Then the big picture: the main parts and how they fit together.
 
 ## How it works, step by step <Level of="intermediate" />
 
-An interactive `<StepDiagram>` walking through the core flow. Each step offers
+Open with an **anatomy** picture (see `components/figures/`): one cutaway of the component's parts,
+from the kernel to user code, with numbered steps from request to response, settings with their defaults,
+and a zoom into the thread or process that does the work.
+Then an interactive `<StepDiagram>` walking through the core flow. Each step offers
 depth levels: Big picture, Protocol, OS / Kernel, Hardware.
 
 ## Internals: system and OS level <Level of="expert" />
@@ -53,6 +58,8 @@ One or more `<DeepDive title="..." question="...">` blocks. Each answers one
 "why" question an experienced engineer would ask, e.g. "Why are full TLS
 handshakes expensive?". Use `<DiagramTabs>` to compare two flows side by side,
 `<CostBars>` for real numbers, and end with what it means in production and in Java.
+Where it fits, include a **timeline** picture (see `components/figures/`): one lane per thread or process,
+showing who holds the request and for how long, with measured numbers and the same step numbers as the anatomy.
 
 ## In production <Level of="intermediate" />
 

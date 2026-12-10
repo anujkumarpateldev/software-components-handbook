@@ -79,8 +79,8 @@ categories:
         summary: NIO connector threads, TLS handshakes, the request lifecycle, limits, and why Nginx sits in front.
         status: drafting
         wave: 1
-        minutes: 50
-        updated: 2026-12-09
+        minutes: 55
+        updated: 2026-12-10
 
   - id: caching-data
     color: "#8e4ec6"
