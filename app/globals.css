@@ -282,3 +282,46 @@ a.card:hover { transform: translateY(-2px); box-shadow: 0 6px 0 var(--shadow); }
 /* Wide tables scroll inside themselves on small screens instead of widening the page
    (a wider page also pushes fixed elements like the read-aloud player off screen). */
 @media (max-width: 860px) { .prose table { display: block; overflow-x: auto; } }
+
+/* System map ("where it sits") */
+.system-map .diagram-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.sm-caption { font-size: 12.5px; font-weight: 600; color: var(--muted); }
+.sm-box { fill: var(--card); stroke: var(--line2); stroke-width: 1.5; }
+.sm-shadow { fill: var(--panel); stroke: var(--line2); stroke-width: 1.2; }
+.sm-label { font: 800 14px var(--font); fill: var(--fg); }
+.sm-sub { font: 600 11px var(--font); fill: var(--muted); }
+.sm-node { transition: opacity .2s; }
+.sm-node.dim { opacity: .55; }
+.sm-node.on .sm-box { fill: var(--accent); stroke: var(--accent); }
+.sm-node.on .sm-shadow { fill: color-mix(in srgb, var(--accent) 35%, var(--card)); stroke: var(--accent); }
+.sm-node.on .sm-label, .sm-node.on .sm-sub { fill: #fff; }
+.sm-glow { fill: none; stroke: color-mix(in srgb, var(--accent) 40%, transparent); stroke-width: 6; }
+.sm-rep { fill: var(--fg); }
+.sm-rep-t { font: 800 11px var(--font); fill: var(--bg); }
+a:hover .sm-node:not(.on) .sm-box { stroke: var(--accent); }
+.sm-path { fill: none; stroke: var(--line2); stroke-width: 2; }
+.sm-path.dashed { stroke-dasharray: 5 5; }
+.sm-edge.on .sm-path { stroke: var(--accent); stroke-width: 2.6; }
+.sm-arrowhead { fill: var(--line2); }
+.sm-arrowhead.on { fill: var(--accent); }
+.sm-elabel { font: 700 11px var(--font); fill: var(--muted); paint-order: stroke; stroke: var(--card); stroke-width: 4px; }
+.sm-edge.on .sm-elabel { fill: var(--accent); }
+.sm-step { fill: var(--card); stroke: var(--line2); stroke-width: 1.5; }
+.sm-step-t { font: 800 11px var(--font); fill: var(--muted); }
+.sm-edge.on .sm-step { fill: var(--accent); stroke: var(--accent); }
+.sm-edge.on .sm-step-t { fill: #fff; }
+.sm-zone { fill: color-mix(in srgb, var(--panel) 60%, transparent); stroke: var(--line2); stroke-width: 1.2; stroke-dasharray: 6 5; }
+.sm-zone.cloud { fill: color-mix(in srgb, var(--blue) 5%, transparent); stroke: color-mix(in srgb, var(--blue) 45%, var(--line2)); }
+.sm-zone.k8s { fill: color-mix(in srgb, var(--good) 6%, transparent); stroke: color-mix(in srgb, var(--good) 50%, var(--line2)); }
+.sm-zone-t { font: 800 11px var(--font); letter-spacing: .08em; fill: var(--muted); }
+.sm-zone-t.small { font-size: 10px; }
+.sm-col { font: 800 10.5px var(--font); letter-spacing: .1em; fill: var(--muted); }
+.sm-tier { fill: color-mix(in srgb, var(--panel) 45%, transparent); }
+.sm-tier.alt { fill: color-mix(in srgb, var(--panel) 85%, transparent); }
+.sm-tier-t { font: 800 12.5px var(--font); fill: var(--fg2); }
+.sm-role { margin-top: 10px; padding: 14px 16px; border-radius: 14px; background: color-mix(in srgb, var(--accent) 8%, var(--card)); border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line)); }
+.sm-role-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 4px; }
+.sm-pin { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 25%, transparent); }
+.sm-role-tag { font-size: 12px; font-weight: 800; color: var(--accent); }
+.sm-role ul { margin: 4px 0 0; padding-left: 20px; font-size: 14.5px; }
+.sm-role li { margin: 2px 0; }
