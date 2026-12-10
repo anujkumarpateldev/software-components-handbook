@@ -1,5 +1,6 @@
 import { TomcatAnatomy, TomcatTimeline } from '@/components/figures/TomcatInternals';
 import { NginxAnatomy, NginxTimeline } from '@/components/figures/NginxInternals';
+import { ApiGatewayAnatomy, ApiGatewayTimeline } from '@/components/figures/ApiGatewayInternals';
 
 // Design preview for the "how it works inside" figures. Not linked from navigation.
 export const metadata = { title: 'Component internals figures · Components Handbook' };
@@ -15,6 +16,9 @@ export default function ComponentInternalsPreview() {
       <h2 id="nginx">Nginx</h2>
       <NginxAnatomy />
       <NginxTimeline />
+      <h2 id="api-gateway">API gateway</h2>
+      <ApiGatewayAnatomy />
+      <ApiGatewayTimeline />
     </div>
   );
 }

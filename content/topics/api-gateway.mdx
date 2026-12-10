@@ -95,6 +95,10 @@ clients ──TLS──▶ │ router ─▶ [authn] ─▶ [authz] ─▶ [rate
 
 ## How it works, step by step <Level of="intermediate" />
 
+The whole picture first, drawn for Spring Cloud Gateway because we measured it; Kong, APISIX and Envoy have the same shape with different names. A few **event loops** (one per core) do all the work. Each request finds its **route**, then runs through a **chain of filters**: check the token, take a rate-limit token, rewrite, then **forward** over a pooled connection. While Redis or the service works, the loop serves other requests. Use **Full size** to see it larger.
+
+<ApiGatewayAnatomy />
+
 Three views: one request **through the filter chain**, how **OAuth tokens** are checked, and how a **distributed rate limit** decides.
 
 <DiagramTabs tabs={[
@@ -392,6 +396,10 @@ We ran the same trivial backend (28-byte JSON from Nginx) behind two gateways pi
   { label: 'SCG: + Redis rate limiter', value: 10100, tone: 'warn', note: 'p99 10.5 → 21.3 ms' },
   { label: 'SCG: + JWT ES256 verification', value: 2115, tone: 'bad', note: 'JDK ECDSA verify ≈ 770 µs' },
 ]} />
+
+The same request as a timeline. The loop's own work is short; most of the wall time is spent waiting for Redis and the service, and during that time the loop serves other requests. That is why a gateway runs out of **CPU**, not threads.
+
+<ApiGatewayTimeline />
 
 <DiagramTabs tabs={[
   {

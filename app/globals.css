@@ -420,3 +420,5 @@ path.fx-head.res { fill: var(--good); }
 .fx-station rect { fill: color-mix(in srgb, var(--accent) 10%, var(--card)); stroke: var(--accent); stroke-width: 1.4; }
 .fx-station text { font: 700 11.5px var(--mono); fill: var(--fg); }
 .fx-guide { stroke: var(--line2); stroke-width: 1; stroke-dasharray: 2 4; }
+.fx-part.filter .fx-title { font-size: 13.5px; }
+.fx-part.filter.fwd .fx-box { stroke: var(--accent); stroke-width: 2; }
