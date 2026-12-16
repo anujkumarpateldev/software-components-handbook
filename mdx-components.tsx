@@ -7,12 +7,13 @@ import { TomcatAnatomy, TomcatTimeline } from '@/components/figures/TomcatIntern
 import { NginxAnatomy, NginxTimeline } from '@/components/figures/NginxInternals';
 import { ApiGatewayAnatomy, ApiGatewayTimeline } from '@/components/figures/ApiGatewayInternals';
 import { RedisAnatomy, RedisTimeline } from '@/components/figures/RedisInternals';
+import { RabbitMQAnatomy, RabbitMQTimeline } from '@/components/figures/RabbitMQInternals';
 
 // Components available in every MDX topic without importing them.
 const components: MDXComponents = {
   StepDiagram, DiagramTabs, Callout, CostBars, DeepDive, Incident, Level, ProsCons, SystemMap,
   TomcatAnatomy, TomcatTimeline, NginxAnatomy, NginxTimeline,
-  ApiGatewayAnatomy, ApiGatewayTimeline, RedisAnatomy, RedisTimeline,
+  ApiGatewayAnatomy, ApiGatewayTimeline, RedisAnatomy, RedisTimeline, RabbitMQAnatomy, RabbitMQTimeline,
 };
 
 export function useMDXComponents(): MDXComponents {

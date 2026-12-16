@@ -1,0 +1,574 @@
+export const tagline = 'RabbitMQ is a message broker: services hand it messages, it routes them into queues, and it delivers each one to a consumer and keeps it until that consumer says the work is done. It is how a web request starts work that finishes later, how services talk without waiting for each other, and how a spike of work is smoothed into a steady stream.';
+
+## TL;DR <Level of="beginner" />
+
+- **RabbitMQ** sits between services. A **publisher** sends a message to an **exchange**, the exchange copies it into one or more **queues** by matching **bindings**, and the broker pushes it to a **consumer**, which **acks** it when the work is done. Until then the broker owns the message.
+- Two acknowledgements make it reliable: **publisher confirms** (the broker tells the publisher "I have stored it") and **consumer acks** (the consumer tells the broker "you can delete it"). Without both, messages can be lost silently.
+- Use **quorum queues** for anything that matters: they replicate every message to a majority of nodes with Raft. On our two-core test machine a 3-node quorum queue confirmed **14,000 messages/s** (1 KB) and delivered in **1.48 ms** median at a steady 1,000/s, against **0.38 ms** for an unreplicated classic queue.
+- **Prefetch** decides consumer speed: one Java consumer took **6,300 msg/s with prefetch 1** and **24,900 with prefetch 100**. Waiting for a confirm after every publish gave **1,391 msg/s**; asynchronous confirms gave **20,300**.
+- RabbitMQ **4.4.2** (December 2026) is current. Since 4.0 there are no mirrored classic queues, AMQP 1.0 is built in, and since 4.3 the metadata store is **Khepri** (Raft) instead of Mnesia. Broadcom sponsors it under the open source MPL 2.0 license.
+
+## Why it exists <Level of="beginner" />
+
+### The problem: a request should not wait for everything
+
+When a customer places an order in a shop, many things should happen: charge the card, send a confirmation email, generate a PDF invoice, tell the warehouse, update recommendations. If the Orders service calls each of these over HTTP and waits, the customer waits for the slowest one, and if the email provider is down, the order fails.
+
+A **message queue** breaks that chain. Orders writes "order 42 was placed" to a queue in a millisecond and answers the customer. Workers pick messages up when they can. If the email worker is down for ten minutes, emails queue up and go out when it is back. If Black Friday brings ten times the orders, the queue absorbs the spike and the workers drain it at their own pace.
+
+This gives three things:
+- **Decoupling in time**: the sender does not need the receiver to be up right now.
+- **Load leveling**: a burst becomes a backlog instead of an outage.
+- **Fan-out and routing**: one event can reach several independent consumers without the sender knowing them.
+
+### AMQP and RabbitMQ
+
+In 2003 John O'Hara at JPMorgan Chase started **AMQP** (Advanced Message Queuing Protocol), an open wire protocol so that banks were not locked into expensive proprietary message buses. **RabbitMQ** was written in 2007 by LShift and CohesiveFT as one of the first AMQP brokers. It was built in **Erlang/OTP**, the language Ericsson made for telephone switches: lightweight processes, message passing, and supervisors that restart failed parts. That choice still shapes how RabbitMQ works inside.
+
+### A short history
+
+| Year | Event |
+|---|---|
+| 2006 | AMQP 0-8 published; 0-9-1 (2008) is the version RabbitMQ is known for |
+| 2007 | RabbitMQ 1.0 by Rabbit Technologies (LShift and CohesiveFT) |
+| 2010 | SpringSource, part of VMware, acquires Rabbit Technologies |
+| 2012 | AMQP 1.0 becomes an OASIS standard (ISO/IEC 19464 in 2014); it is a different protocol from 0-9-1 |
+| 2013 | RabbitMQ moves to Pivotal with the Spring team |
+| 2019 | **3.8**: **quorum queues** (Raft replication) and feature flags; VMware buys Pivotal back |
+| 2021 | **3.9**: **streams**, an append-only replicated log |
+| Nov 2023 | Broadcom completes its acquisition of VMware; RabbitMQ is now part of VMware Tanzu at Broadcom |
+| Jun 2024 | New community support policy: public patches only for the latest release series |
+| Sep 2024 | **4.0**: classic queue mirroring removed, AMQP 1.0 a core protocol, Khepri fully supported |
+| Apr 2026 | **4.3**: Khepri is the only metadata store, Mnesia removed; quorum queues get 32 priorities and half the per-message memory |
+| Oct 2026 | **4.4**: native delayed messages on quorum queues, AZ-aware replica placement, Erlang/OTP 29 |
+| Dec 2026 | **4.4.2** and 4.3.9 are the current releases |
+
+## Mental model and architecture <Level of="beginner" />
+
+<SystemMap variant="stack" highlight={['rabbitmq']} title="RabbitMQ in a real system" role={{
+  title: 'RabbitMQ in ShopNow',
+  points: [
+    'The Orders service publishes "order placed" to a topic exchange and answers the customer at once',
+    'Email, invoice and warehouse workers each read their own quorum queue, so a slow email provider never slows checkout',
+    'Runs as a 3-node cluster across availability zones; Kafka keeps the long-term event log, RabbitMQ the work to be done',
+  ],
+}} />
+
+Think of RabbitMQ as **a post office with sorting rules**:
+
+- The publisher drops a letter in a **mailbox** (an exchange) with an address label (the **routing key**, like `order.created`).
+- The post office has **sorting rules** (bindings): "letters labelled `order.*` go to the audit box and the email box".
+- Each **box** (queue) is emptied by its own mail carrier (consumer). A carrier takes a few letters at a time (prefetch), and signs for each one when it is delivered (ack). An unsigned letter goes back into the box if the carrier disappears.
+- The post office gives the sender a **receipt** (publisher confirm) once the letter is safely in the building.
+
+### Exchanges: how a message finds its queues
+
+| Exchange type | Routes to queues whose binding... | Typical use |
+|---|---|---|
+| **direct** | key equals the routing key | Work queues: `invoice.generate` |
+| **topic** | pattern matches, `*` = one word, `#` = zero or more | Events: `order.created`, `order.#` |
+| **fanout** | always, the routing key is ignored | Broadcast to every subscriber |
+| **headers** | message headers match | Rare; routing on several attributes |
+| default (`""`) | queue name equals the routing key | "Send straight to this queue" |
+
+An exchange is not a process and stores nothing. It is a routing table that the channel looks up when a message arrives. If no binding matches, the message is dropped, unless the publisher set `mandatory` (the broker returns it) or the exchange has an **alternate exchange**.
+
+### Queue types
+
+| | Classic | Quorum | Stream |
+|---|---|---|---|
+| Replicated | No (mirroring removed in 4.0) | Yes, Raft majority | Yes, leader and replicas |
+| Messages after ack | Deleted | Deleted | Kept until retention removes them |
+| Consumers | Compete for messages | Compete for messages | Each reads from its own offset |
+| Ordering | FIFO | FIFO; priorities since 4.3 | Log order |
+| Poison message protection | No | `delivery-limit`, 20 by default | Not needed |
+| Use for | Temporary, reply and exclusive queues | **Default for business data** | Replay, large fan-out, event history |
+
+### The other parts
+
+- **Connection**: one TCP connection per application instance, long-lived, with heartbeats (60 s by default).
+- **Channel**: a lightweight session inside a connection. Publishing and consuming happen on channels; use one per thread.
+- **Virtual host**: an isolated namespace of exchanges, queues and permissions, like a database in PostgreSQL.
+- **Dead-letter exchange (DLX)**: where rejected, expired or over-limit messages go instead of disappearing.
+- **Cluster**: usually 3 nodes. Metadata (users, queues, bindings) is on every node; each queue's data lives on its replicas.
+
+## How it works, step by step <Level of="intermediate" />
+
+<RabbitMQAnatomy />
+
+<DiagramTabs tabs={[
+  {
+    label: '1. Publish with a confirm',
+    content: (
+      <StepDiagram
+        title="Orders publishes order.created to a quorum queue on 3 nodes"
+        actors={['Orders (Java)', 'Channel', 'Queue leader', 'Followers']}
+        steps={[
+          {
+            from: 'Orders (Java)', to: 'Channel', label: 'basic.publish exchange=orders key=order.created',
+            note: 'persistent, 1 KB body',
+            levels: {
+              overview: <p>The service sends the message on an open channel of its long-lived connection. Nothing comes back yet: publishing is asynchronous.</p>,
+              protocol: <p>AMQP 0-9-1 sends three frames: <code>basic.publish</code> with the exchange and routing key, a content header with properties (<code>delivery_mode=2</code> for persistent, <code>content_type</code>, <code>message_id</code>), and one or more body frames of up to <code>frame_max</code> (128 KB by default).</p>,
+              os: <p>The frames go through the client's socket send buffer. On the broker, the connection's reader process gets them from the kernel and hands each frame to the channel process as an Erlang message.</p>,
+            },
+          },
+          {
+            from: 'Channel', to: 'Queue leader', label: 'route: order.created matches 2 bindings',
+            note: 'one copy per matching queue',
+            levels: {
+              overview: <p>The channel looks up the exchange's bindings and sends the message to every matching queue. Here that is email-jobs and audit-log.</p>,
+              protocol: <p>If nothing matches and <code>mandatory</code> was set, the broker sends <code>basic.return</code>; otherwise the message is silently dropped. Topic matching uses a trie of binding patterns, so thousands of bindings stay cheap.</p>,
+              os: <p>The channel and the queue are separate Erlang processes, possibly on different nodes. Credit flow limits how many messages one process can send another before it must wait, which is how back-pressure travels from a slow disk back to the publisher.</p>,
+            },
+          },
+          {
+            from: 'Queue leader', to: 'Followers', label: 'Raft append + replicate',
+            note: 'leader WAL and 2 followers',
+            levels: {
+              overview: <p>The quorum queue leader writes the message to its log and sends it to the followers. It counts as stored when a majority, 2 of 3, has it on disk.</p>,
+              protocol: <p>This is Raft: each entry has a term and an index; followers append in order and acknowledge the index they have. If the leader dies, a follower with the most complete log becomes leader.</p>,
+              os: <p>All quorum queues on a node share one write-ahead log, which batches many entries into one <code>write()</code> and one <code>fsync()</code>. Entries later move to per-queue segment files.</p>,
+              hardware: <p>An fsync costs from about 50 µs on a datacenter NVMe drive with power-loss protection to several milliseconds on network block storage. Batching is what makes thousands of confirms per second possible.</p>,
+            },
+          },
+          {
+            from: 'Queue leader', to: 'Orders (Java)', label: 'basic.ack delivery-tag=1871',
+            note: 'the publisher confirm',
+            levels: {
+              overview: <p>Now the publisher knows the message survives the loss of any one node. At a steady 1,000 msg/s we measured 1.48 ms median from publish to delivery on 3 nodes.</p>,
+              protocol: <p>Confirms carry the channel's sequence number. One ack with <code>multiple=true</code> confirms everything up to that number, so the broker often confirms in batches. A <code>basic.nack</code> means the broker could not take responsibility for the message.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '2. Consume with prefetch and ack',
+    content: (
+      <StepDiagram
+        title="The email worker consumes email-jobs with prefetch 2"
+        actors={['Email worker', 'Channel', 'Queue leader']}
+        steps={[
+          {
+            from: 'Email worker', to: 'Channel', label: 'basic.qos prefetch=2, basic.consume',
+            levels: {
+              overview: <p>The consumer subscribes and says it can hold at most 2 unacknowledged messages at a time. Spring AMQP uses 250 unless you change it.</p>,
+              protocol: <p>RabbitMQ applies the prefetch per consumer. Per-channel (global) prefetch is deprecated and disabled by default since 4.3.</p>,
+            },
+          },
+          {
+            from: 'Queue leader', to: 'Email worker', label: 'basic.deliver m1, m2',
+            note: 'pushed, not polled',
+            levels: {
+              overview: <p>The broker pushes messages as long as the consumer has room. m3 stays "ready" in the queue because 2 are already unacknowledged.</p>,
+              protocol: <p>Each delivery has a delivery tag, a number unique on the channel. <code>redelivered=true</code> tells the consumer that this message was delivered before and not acked, so the work may have happened already.</p>,
+              os: <p>On the Java side, the connection's reader thread decodes frames and hands deliveries to the consumer work pool, so a slow handler does not block the socket.</p>,
+            },
+          },
+          {
+            from: 'Email worker', to: 'Queue leader', label: 'basic.ack m1',
+            note: 'after the email was sent',
+            levels: {
+              overview: <p>The worker acks after the work is done. The broker deletes m1 and delivers m3 into the free slot.</p>,
+              protocol: <p>If the channel or connection closes before the ack, every unacked message goes back to the queue and is delivered again, possibly to another consumer. That is why handlers must be idempotent.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '3. A message that keeps failing',
+    content: (
+      <StepDiagram
+        title="A poison message: reject, redeliver, dead-letter"
+        actors={['Worker', 'Quorum queue', 'Dead-letter exchange', 'Parking queue']}
+        steps={[
+          {
+            from: 'Worker', to: 'Quorum queue', label: 'basic.nack requeue=true',
+            note: 'the handler threw',
+            levels: {
+              overview: <p>The handler fails on this message, for example because of bad data. The message goes back to the queue and is delivered again at once, often to the same worker.</p>,
+              protocol: <p>Spring AMQP requeues on exceptions by default (<code>defaultRequeueRejected=true</code>). Throw <code>AmqpRejectAndDontRequeueException</code> for errors that will never succeed.</p>,
+            },
+          },
+          {
+            from: 'Quorum queue', to: 'Dead-letter exchange', label: 'delivery-count > 20: dead-letter',
+            levels: {
+              overview: <p>Quorum queues count failed deliveries. Since 4.0 the default <code>delivery-limit</code> is 20; after that the message is dead-lettered, or dropped if no dead-letter exchange is set.</p>,
+              protocol: <p>Since 4.3 a quorum queue can also wait between retries (<code>x-delayed-retry-type</code>), so a failing message no longer spins in a tight loop.</p>,
+            },
+          },
+          {
+            from: 'Dead-letter exchange', to: 'Parking queue', label: 'x-death headers added',
+            levels: {
+              overview: <p>The message lands in a parking queue with headers saying where it came from and why. Someone fixes the bug and moves the messages back, for example with the shovel plugin.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+]} />
+
+## Internals: system and OS level <Level of="expert" />
+
+### Everything is an Erlang process
+
+A RabbitMQ node is one operating system process: the Erlang virtual machine, called BEAM. Inside it run hundreds of thousands of **Erlang processes**. They are not OS threads: each is a few hundred bytes to a few kilobytes of heap with its own mailbox, and they talk only by sending each other messages.
+
+- Each **connection** has a reader and a writer process.
+- Each **channel** is a process.
+- Each **queue** (or each quorum queue replica) is a process.
+- Supervisors restart any of them that crash, without taking the node down.
+
+BEAM runs one **scheduler** thread per CPU core and spreads processes across them. Scheduling is preemptive: a process may run for a fixed budget of "reductions" before another one gets its turn, so one busy queue cannot freeze the node the way one slow command freezes Redis. The other side: **one queue is one process, so one queue uses at most about one core**. To go beyond that, use several queues (or the consistent-hash exchange, or a stream with several consumers).
+
+### Back-pressure: credit flow and alarms
+
+If publishers are faster than a queue can write to disk, something must slow them down. RabbitMQ does this in two layers:
+
+1. **Credit flow** between processes. A sender gets a number of credits and spends one per message; the receiver grants more as it catches up. When a queue falls behind, the channel waits, then the connection's reader stops reading from the socket. TCP fills up, and the publisher's `basicPublish` call blocks. The management UI shows such connections in the `flow` state.
+2. **Resource alarms** for the whole node. When memory use crosses the high watermark (60% of RAM by default) or free disk falls under `disk_free_limit` (50 MB by default), the node **blocks every connection that publishes**, cluster-wide, until the alarm clears. Consumers are not blocked, so they can drain the queues that caused it.
+
+We triggered a disk alarm while a publisher sent 5,000 msg/s: publishing dropped to **zero for the 10 seconds** the alarm lasted and was back at 5,000/s within a second of it clearing. Clients get a `connection.blocked` notification; a publisher that does not handle it just hangs. The 50 MB default is far too low for production. Set it to at least the size of your memory, so a node can always page its memory out.
+
+### Where messages live
+
+- **Classic queues** keep a per-queue index and a shared per-node message store. Since 3.12 they write messages to disk early and keep only a small part in memory, so a long queue costs little RAM. With 1 million persistent 1 KB messages, the node's memory grew only from 157 to 222 MB and the queue process used 2.9 MB; the data directory held 1.18 GB.
+- **Quorum queues** append to the node's shared **write-ahead log**, then move entries into per-queue **segment files**. Recent entries are also kept in memory tables until they are flushed. On 3.12, the same 1 million messages grew node memory from 241 MB to **1.32 GB**. RabbitMQ 4.3 halved the per-message overhead, but a long quorum queue still costs memory, so set `x-max-length` or `x-max-length-bytes`.
+- **Streams** write an append-only segmented log (the `osiris` library) and send it to consumers with `sendfile()`, so reading old data is cheap and does not need the queue process.
+
+<CostBars unit="messages per second, 1 producer, 1 consumer, 1 KB, one node on 2 cores" rows={[
+  { label: 'Classic, transient, auto-ack (no guarantees)', value: 49066, tone: 'warn', note: 'lost on a crash' },
+  { label: 'Stream, publisher confirms', value: 33268, tone: 'good', note: 'messages kept after reading' },
+  { label: 'Classic, transient, confirms, manual ack', value: 30980, tone: 'warn', note: 'lost if the node restarts' },
+  { label: 'Quorum queue (1 replica), confirms, manual ack', value: 23465, tone: 'good', note: 'fsync batched in the WAL' },
+  { label: 'Classic durable, persistent, confirms, manual ack', value: 18071, tone: 'good', note: 'one copy, on one node' },
+]} />
+
+These numbers are for RabbitMQ 3.12.1 with PerfTest, the broker pinned to 2 cores and the load generator to 2 others. A quorum queue with one replica is not replicated; it is shown to compare the storage paths. The 3-node results are in the deep dive below.
+
+### Metadata: from Mnesia to Khepri
+
+Queues, exchanges, bindings, users and policies live in a **metadata store** replicated to every node. For 16 years this was **Mnesia**, Erlang's built-in database. Mnesia does not handle network partitions well: after a partition, nodes had to pick one side's view (`pause_minority`, `autoheal`) and could lose definitions. **Khepri** replaces it with a tree-shaped store replicated by Raft, the same algorithm as quorum queues, so a minority side simply cannot change metadata. Khepri was experimental in 3.13, supported in 4.0, and the only store in 4.3, which also removed the partition-handling settings.
+
+## In Java <Level of="expert" />
+
+### The libraries
+
+| Library | Version (Dec 2026) | What it is |
+|---|---|---|
+| `com.rabbitmq:amqp-client` | 5.38.0 (Spring Boot 4.2 manages 5.37.1) | The AMQP 0-9-1 client: `ConnectionFactory`, `Channel`, `basicPublish`, `basicConsume` |
+| `com.rabbitmq.client:amqp-client` | 1.7.0 | The newer **AMQP 1.0** client for RabbitMQ 4.x, with a fluent publisher and consumer API |
+| `com.rabbitmq:stream-client` | 1.13.2 | The native **stream** protocol client: sub-millisecond, high-throughput log reads and writes |
+| Spring AMQP (`spring-rabbit`) | 4.2.0 | `RabbitTemplate`, `@RabbitListener`, `CachingConnectionFactory`, retry, dead-lettering helpers |
+| Spring Boot | 4.2.0 | `spring-boot-starter-amqp` auto-configures all of the above from `spring.rabbitmq.*` |
+| Spring Cloud Stream | 2025.x | Binder abstraction over RabbitMQ or Kafka; useful when you might switch brokers |
+
+Spring AMQP 4.2 adds `setDeliveryTime()` for RabbitMQ 4.4's native delayed messages, batch settings on `@RabbitListener`, and enables TLS hostname verification by default through `amqp-client` 5.33 and later.
+
+### Threads and memory in the client
+
+- **One connection, many channels.** A connection is one TCP socket. With the default blocking I/O, each connection has **one reader thread**. `CachingConnectionFactory` shares one connection per application and caches **25 channels** by default; the cache size is not a limit unless you set `channelCheckoutTimeout`.
+- **Channels are not for sharing.** The Java API guide says sharing a `Channel` between threads should be avoided. Concurrent publishes on one channel can interleave frames. `RabbitTemplate` takes a channel from the cache for each operation, which is safe.
+- **Consumers** run on a separate `ExecutorService` (the consumer work pool), so a slow handler does not stop the reader thread. Spring's listener containers add their own threads: `concurrency` consumers per listener.
+- **Memory**: message bodies arrive as `byte[]` on the heap. With prefetch 250 and 1 MB messages, one consumer can hold 250 MB of unacknowledged data in the JVM. Lower the prefetch for large messages.
+- **Recovery**: since client 4.0, automatic connection and topology recovery is on by default. Recovery re-declares queues and consumers, but unconfirmed publishes during the outage are your problem: keep them and retry on `nack` or timeout.
+
+### What the patterns cost
+
+We measured each pattern with `amqp-client` 5.37.1 on Java 21, sending 1 KB persistent messages to a durable classic queue on the same broker:
+
+<CostBars unit="messages per second, one Java thread (amqp-client 5.37.1)" rows={[
+  { label: 'Publish, no confirms', value: 31378, tone: 'warn', note: 'fast, but a crash loses messages silently' },
+  { label: 'Publish, async confirms, 1,000 in flight', value: 20337, tone: 'good', note: 'safe and fast: the default to aim for' },
+  { label: 'Publish, waitForConfirms after 100', value: 15081, tone: 'good', note: 'simple and safe' },
+  { label: 'Publish, waitForConfirms after every message', value: 1391, tone: 'bad', note: 'one fsync round trip each' },
+  { label: 'New connection for every message', value: 192, tone: 'bad', note: 'TCP + AMQP handshake each time' },
+]} />
+
+<CostBars unit="messages per second, one Java consumer draining 300,000 messages" rows={[
+  { label: 'auto-ack', value: 41203, tone: 'warn', note: 'a crash loses everything in flight' },
+  { label: 'manual ack, prefetch 1000', value: 27143, tone: 'good' },
+  { label: 'manual ack, prefetch 100', value: 24936, tone: 'good' },
+  { label: 'manual ack, prefetch 10', value: 18166, tone: 'good' },
+  { label: 'manual ack, prefetch 1', value: 6301, tone: 'bad', note: 'one network round trip per message' },
+]} />
+
+### A safe Spring Boot setup
+
+```yaml
+spring:
+  rabbitmq:
+    host: rabbitmq.internal
+    publisher-confirm-type: correlated   # confirms, delivered to a callback
+    publisher-returns: true              # unroutable messages come back
+    template:
+      mandatory: true
+    listener:
+      simple:
+        prefetch: 50                     # default 250; lower for slow or large messages
+        acknowledge-mode: auto           # ack when the listener returns, nack if it throws
+        default-requeue-rejected: false  # failures go to the dead-letter exchange
+        retry:
+          enabled: true                  # a few local retries with backoff first
+          max-attempts: 3
+```
+
+```java
+@Bean
+Queue emailJobs() {
+  return QueueBuilder.durable("email-jobs")
+      .quorum()                              // x-queue-type: quorum
+      .deliveryLimit(5)                      // dead-letter after 5 failed deliveries
+      .deadLetterExchange("dlx")
+      .build();
+}
+
+@RabbitListener(queues = "email-jobs")
+void send(OrderPlaced event) {
+  mailer.sendConfirmation(event.orderId()); // must be idempotent: it can run twice
+}
+```
+
+### Java gotchas
+
+- `rabbitTemplate.convertAndSend()` returns before the broker has the message. Without confirms and a callback that handles `nack`, you do not know whether it was stored.
+- The **transactional outbox**: publishing after a database commit can fail, and publishing before it can send events for rolled-back orders. Write the event to an outbox table in the same transaction and publish from there.
+- `consumer_timeout` (30 minutes by default) closes the channel of a consumer that holds a message too long without acking. Long jobs should ack early and track progress elsewhere, or raise the timeout per queue.
+- A listener that throws on every message with `default-requeue-rejected: true` and a classic queue loops forever at full CPU. Use quorum queues (delivery limit) or turn requeue off.
+- Virtual threads work fine for handlers. The client's own I/O is still one platform thread per connection with blocking I/O; recent 5.x clients offer a Netty transport for many connections.
+
+## Advanced deep dives <Level of="expert" />
+
+<DeepDive title="When is a message really safe? Confirms, persistence and quorum queues" question="Your service published an order event and RabbitMQ crashed a second later. Was the event lost? What has to be true for the answer to be no?">
+
+A message survives a crash only if **four** things are true at once:
+
+1. It was published as **persistent** (`delivery_mode=2`). Spring does this by default.
+2. It went into a **durable** queue (quorum queues and streams always are).
+3. The publisher **waited for a confirm**. Before the confirm, the message may only be in a socket buffer or an Erlang mailbox.
+4. The queue is **replicated** if a disk or a whole node can be lost: a classic queue lives on one node only.
+
+The confirm is the only signal that the broker took responsibility. For a classic queue it means "written to the message store"; for a quorum queue it means "written and fsynced on a majority of replicas".
+
+<CostBars unit="messages per second, 1 KB persistent, confirms, 3 nodes sharing 2 cores" rows={[
+  { label: 'Classic queue, one node', value: 18947, tone: 'warn', note: 'node 1 loses its disk: messages gone' },
+  { label: 'Quorum queue, 3 replicas', value: 13973, tone: 'good', note: 'survives the loss of any one node' },
+]} />
+
+At a steady 1,000 messages per second, the median time from publish to delivery was **1.48 ms** for the 3-replica quorum queue and **0.38 ms** for the classic queue; the 99th percentile was **20.1 ms** against **6.1 ms**. Here all three nodes ran on the same two cores and talked over loopback, so in a real cluster the network adds its round trip, typically 0.2 to 1 ms between availability zones, and the CPU cost is spread over three machines.
+
+<DiagramTabs tabs={[
+  {
+    label: '(a) Fire and forget',
+    content: (
+      <StepDiagram
+        title="(a) No confirms: the publisher never knows"
+        actors={['Publisher', 'Broker node 1', 'Disk']}
+        steps={[
+          { from: 'Publisher', to: 'Broker node 1', label: 'basic.publish', note: 'call returns at once', levels: { overview: <p>The client writes the frames to the socket and moves on. 31,000 msg/s from one Java thread.</p> } },
+          { from: 'Broker node 1', to: 'Disk', label: 'queued in memory, written later', levels: { overview: <p>If the node crashes now, or the TCP connection drops with data in its buffers, the message is gone and nobody is told.</p>, os: <p>Even a <code>write()</code> only reaches the page cache; without <code>fsync</code> a power loss can lose it.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '(b) Confirmed on a quorum',
+    content: (
+      <StepDiagram
+        title="(b) Confirms on a quorum queue: safe after a majority stored it"
+        actors={['Publisher', 'Leader', 'Follower 1', 'Follower 2']}
+        steps={[
+          { from: 'Publisher', to: 'Leader', label: 'basic.publish seq=1871', levels: { overview: <p>The publisher keeps the message in an outstanding map, keyed by sequence number.</p> } },
+          { from: 'Leader', to: 'Follower 1', label: 'append entries', levels: { overview: <p>The leader writes its WAL and sends the entry to both followers in parallel.</p> } },
+          { from: 'Follower 1', to: 'Leader', label: 'stored up to index n', note: 'majority: leader + 1', levels: { overview: <p>With the leader's own copy, one follower makes a majority. The slower follower does not delay the confirm.</p> } },
+          { from: 'Leader', to: 'Publisher', label: 'basic.ack seq=1871 multiple', levels: { overview: <p>The publisher removes everything up to 1871 from its outstanding map. On <code>nack</code> or timeout it publishes again, so consumers must handle duplicates.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+**Why classic queue mirroring was removed.** Mirrored classic queues (until 3.13) copied messages to mirrors without a consensus algorithm. After a network partition or an unlucky restart order, a mirror that was behind could become the master and the newer messages were thrown away, and synchronizing a new mirror blocked the queue. Quorum queues use Raft, which only elects a replica that has every confirmed entry. RabbitMQ 4.0 removed mirroring entirely.
+
+**In Java**: use publisher confirms with a correlated callback (Spring) or `ConfirmListener` (plain client), keep unconfirmed messages until acked, republish on nack or timeout, and make consumers idempotent with a message id. Exactly-once delivery does not exist here; at-least-once plus idempotence is the design.
+
+</DeepDive>
+
+<DeepDive title="Prefetch, slow consumers and long queues" question="The queue has 2 million messages, consumers are idle half the time, and RabbitMQ is using all its memory. How can all three be true at once?">
+
+<RabbitMQTimeline />
+
+Delivery is a conversation: the broker may only push as many messages as the consumer's **prefetch** allows, then it waits for acks. With **prefetch 1** the consumer handles a message, acks, and then sits idle for a full network round trip until the next one arrives. With a larger prefetch, the next messages are already in the consumer's buffer when it finishes the current one.
+
+We drained 300,000 messages with one Java consumer (see the costs above): **6,300 msg/s at prefetch 1**, **18,200 at 10**, **24,900 at 100**, and **27,100 at 1,000**. Most of the gain comes by 100. When we ran the same prefetch-1 consumer against a publisher sending as fast as it could, the publisher sent **19,700 msg/s** and the consumer got **984 msg/s**: the queue grew by about 18,700 messages every second and the median message waited **11 seconds**.
+
+Too large a prefetch has its own costs:
+
+- **Unfair work**: with prefetch 1,000 and 10 consumers, the first consumer can grab 1,000 messages while the other nine are idle.
+- **Memory in the client**: every prefetched message is in the consumer's heap.
+- **Redelivery storms**: if a consumer crashes, all of its prefetched messages are redelivered, maybe thousands.
+
+A practical rule: prefetch = (consumer throughput per second) × (round-trip time) × 2, and somewhere between 10 and 300 for most jobs. Fast handlers want more; slow or large jobs want 1 to 10.
+
+**Long queues are a symptom, not storage.** RabbitMQ is happiest when queues are short. A queue with millions of messages costs memory and disk, slows restarts and leader elections, and every message in it is late. Use `x-max-length` with `overflow: reject-publish` so publishers get a `nack` instead of the broker running out of disk, add consumers (each queue is still one process), or split the work across queues. If you need to keep and replay millions of messages, that is a **stream** (or Kafka), not a queue.
+
+</DeepDive>
+
+<DeepDive title="Quorum queues, partitions and failover" question="One of three RabbitMQ nodes loses its network for 30 seconds. What happens to publishers and consumers on each side, and can any message be lost?">
+
+A quorum queue is a Raft group: one **leader** and, usually, two **followers** on other nodes. Only the leader accepts publishes and delivers to consumers; followers copy its log.
+
+- **The isolated node holds the leader.** It can no longer reach a majority, so it stops confirming. Publishers connected to it get no confirms (and time out); consumers connected through it stop getting deliveries. The two other nodes elect a new leader within a few seconds, the one with the most complete log, and service continues there. When the network heals, the old leader rejoins as a follower and discards any entries that were never confirmed.
+- **The isolated node holds a follower.** Nothing visible happens; the leader still has a majority. The follower catches up later from the leader's log or a snapshot.
+- **Two of three nodes are lost.** No majority, no progress: the queue is unavailable until a node returns. This is the CP choice of Raft: it prefers stopping to losing confirmed data.
+
+What this means in practice:
+
+- Run **3 or 5 nodes**, one per availability zone. RabbitMQ 4.4 can place replicas by zone (`quorum_queue.member_placement_tag = az`). An even number of nodes adds cost without adding tolerance.
+- Clients must **reconnect to another node** and re-declare their consumers. The Java client's automatic recovery does this if you give it all node addresses (or a load balancer).
+- Leaders should be **spread** across nodes, or one node does all the work. `rabbitmq-queues rebalance quorum` moves them; Tanzu RabbitMQ 4.4 adds automatic leader migration.
+- **Ordering** holds per queue, but a redelivered message can arrive after newer ones, and two consumers on one queue process in parallel. If order matters, use one active consumer (`x-single-active-consumer`) or partition by key.
+
+**Why not just Kafka?** Kafka is also a replicated log, but consumers track their own offsets and messages stay after reading, which is ideal for event history, many independent readers and replay. RabbitMQ queues track each message's state and delete it after the ack, which is ideal for work distribution: per-message acks, retries, dead-lettering, priorities, delays and flexible routing. RabbitMQ streams cover part of Kafka's ground inside the same broker.
+
+</DeepDive>
+
+## In production <Level of="intermediate" />
+
+### Topology
+
+- **3 nodes**, one per availability zone, same version, behind a TCP load balancer or with all addresses in the client configuration.
+- **Quorum queues** by default (`default_queue_type = quorum` per virtual host), classic queues only for temporary or exclusive queues.
+- On Kubernetes, the **RabbitMQ Cluster Operator** (open source) manages StatefulSets, persistent volumes and rolling upgrades; the **Messaging Topology Operator** manages queues, exchanges and users as resources.
+- Keep definitions (exchanges, queues, bindings, policies, users) in **code or exported JSON** and load them at boot, so a rebuilt cluster is never empty (see the TeamCity incident).
+
+### Settings that matter
+
+| Setting | Default | Advice |
+|---|---|---|
+| `disk_free_limit` | 50 MB | At least the RAM size, for example `disk_free_limit.absolute = 8GB` |
+| `vm_memory_high_watermark` | 0.6 of RAM | Keep; size the node so normal load stays well below it |
+| Queue type | classic | Set `default_queue_type = quorum` |
+| `delivery-limit` (quorum) | 20 | Lower (3 to 10) with a dead-letter exchange |
+| `consumer_timeout` | 30 min | Raise per queue for long jobs, never disable globally |
+| `heartbeat` | 60 s | Keep; lower values cause false disconnects under load |
+| Max length | none | Set `x-max-length` or `x-max-length-bytes` with `reject-publish` |
+| Prefetch (Spring) | 250 | Tune per listener, see the deep dive |
+
+### Monitoring
+
+Enable the `rabbitmq_prometheus` plugin (port 15692) and use the official Grafana dashboards. Watch:
+
+- **Queue depth**: ready and unacked messages per queue, and their trend. A growing queue means consumers cannot keep up.
+- **Publish, deliver and ack rates**, and **redeliveries** (poison messages, crashing consumers).
+- **Consumers per queue**: zero consumers on a busy queue is the CircleCI incident.
+- **Alarms**, memory and free disk per node; **connections in flow** state.
+- **Connection and channel churn**: thousands of opens per second means an application is not reusing connections (we measured 192 msg/s when opening a connection per message).
+- **File descriptors** and Erlang process count against their limits.
+- Quorum queue **leaders per node** and the **Raft commit latency**.
+
+### Upgrades
+
+RabbitMQ upgrades one minor version at a time with rolling restarts, using **feature flags**: after all nodes run the new version, enable the new flags. Plan the jump from 3.x: classic mirrored queues must be migrated to quorum queues before 4.0, and Mnesia must be converted to Khepri (the `khepri_db` flag) before 4.3. Only the latest release series gets public patches, so budget for a minor upgrade about every six months.
+
+## Flavors and vendors <Level of="intermediate" />
+
+| Offering | What it is | Notes |
+|---|---|---|
+| **RabbitMQ** (open source) | The broker, MPL 2.0, developed by the core team at Broadcom | Public patches only for the current series; 4.4 community support runs to July 2027 |
+| **VMware Tanzu RabbitMQ** | Broadcom's commercial edition | Long-term support (4.2 until 2030), warm-standby replication to another cluster, JMS over AMQP 1.0, federation v2, automatic leader migration |
+| **Amazon MQ for RabbitMQ** | AWS managed brokers | Single instance or 3-node cluster; RabbitMQ 4.2 supported; you choose instance sizes |
+| **CloudAMQP** | Managed RabbitMQ by 84codes, on AWS, GCP and Azure | The largest independent host; also offers LavinMQ |
+| **LavinMQ** | A separate AMQP 0-9-1 broker by 84codes, written in Crystal | Compatible clients, simpler internals, not a RabbitMQ fork |
+| **Kubernetes operators** | Cluster Operator and Topology Operator (open source) | The common self-hosted path |
+
+Azure and Google Cloud have no first-party managed RabbitMQ; their native answers are Azure Service Bus and Google Pub/Sub, or CloudAMQP from their marketplaces.
+
+## Real-world problems and incidents <Level of="expert" />
+
+<Incident title="CircleCI: a timeout nobody knew about stopped a queue's consumers" when="May 2021">
+CircleCI upgraded RabbitMQ from 3.8.9 to 3.8.16. The changelog described a new 15-minute delivery acknowledgement timeout as applying to quorum queues, which CircleCI did not use. It applied to all queue types. Consumers of the queue that destroys finished build VMs held messages longer than 15 minutes, had their channels closed one by one, and the queue ended up with no consumers at all. VMs were not cleaned up, the platform hit cloud quotas, the database ran out of burst capacity, and jobs were delayed for about 12 hours. An alert on the growing queue fired but did not page anyone. Lesson: alert on "queue has zero consumers" and on queue age, read release notes for default changes, and design long jobs to ack within `consumer_timeout`.
+</Incident>
+
+<Incident title="TeamCity Cloud: one node out of memory, then a restart that erased the definitions" when="July 1, 2022">
+One RabbitMQ node ran out of RAM and stopped serving, but kept TCP connections open instead of refusing them. A bug in TeamCity's client code created a new thread for every waiting connection, which exhausted the server's thread pool and stopped build processing. Scaling the overloaded node pushed the others over too, and the restore attempt restarted all nodes. Their Mnesia data was on local disks that did not survive, so the rebuilt cluster had no queues, exchanges or users. Billing, which depended on messaging between services, was down for about 2 hours 25 minutes. Lesson: put broker data on persistent volumes, keep definitions in code so a cluster can be rebuilt, set client connection timeouts, and never let a waiting publisher consume unbounded threads.
+</Incident>
+
+<Incident title="OAuth2 token proxy minted admin tokens without authentication (GHSA-cfvg-5q96-8mhm)" when="November 2026">
+The management plugin's OAuth2 integration included a token-endpoint proxy that forwarded requests to the identity provider with the broker's stored client secret, without checking who was asking. On brokers configured with `management.oauth_client_secret` and an identity provider that allows the `client_credentials` or `password` grant with admin scopes, anyone who could reach the management port could obtain an administrator token, valid for the HTTP API and for AMQP. CVSS 9.1 (critical). Affected 4.4.0, 4.3.3 to 4.3.7 and 4.2.9 to 4.2.12; fixed in 4.4.1, 4.3.8 and 4.2.13 (the last only for commercial customers). Lesson: never expose the management port (15672) to untrusted networks, and patch inside the current series.
+</Incident>
+
+<Incident title="The poison message that never leaves" when="recurring">
+A message with bad data makes the consumer throw. The default requeues it, it is delivered again in microseconds, it fails again, and the consumer spends all its CPU on one message while good messages wait behind it; logs grow by gigabytes per hour. On classic queues this loops forever. Lesson: use quorum queues with a low `delivery-limit` and a dead-letter exchange, do not requeue on errors that cannot succeed, and add retry with delay rather than immediate requeue.
+</Incident>
+
+<Incident title="Partitions with mirrored queues: autoheal throws messages away" when="until 3.13">
+Before 4.0, many clusters used classic mirrored queues with `cluster_partition_handling = autoheal`. After a short network partition, both sides kept accepting messages; when the partition healed, autoheal restarted the "losing" side, and everything it had accepted during the partition was discarded. Teams found gaps in their data days later. Lesson: this is why mirroring was removed and Khepri and quorum queues use Raft. If you still run 3.x, migrate.
+</Incident>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Per-message acknowledgements, redelivery, dead-lettering, TTLs, priorities and delays built in: the tools you need for reliable background work',
+    'Flexible routing with direct, topic, fanout and headers exchanges, without the publisher knowing who consumes',
+    'Quorum queues give Raft-replicated, confirmed messages with automatic failover',
+    'Low latency at moderate rates: 0.38 ms median for a classic queue, about 1.5 ms replicated, on our small test machine',
+    'Many protocols on one broker: AMQP 0-9-1 and 1.0, MQTT, STOMP, streams; clients in every language; first-class Spring support',
+    'Mature, open source (MPL 2.0), with managed offerings and a Kubernetes operator',
+  ]}
+  cons={[
+    'One queue is one Erlang process, so a single queue tops out around one core; scaling means more queues',
+    'Long queues are costly: memory, slow restarts, late messages. It is not a long-term event store',
+    'Lower throughput than log-based systems such as Kafka for large event streams and replay',
+    'Easy to misuse: without confirms, acks, prefetch tuning and limits, messages are lost or brokers fill up',
+    'Erlang internals are unfamiliar to most teams, which makes deep debugging harder',
+    'Only the latest series gets public patches; long-term support needs a commercial license or frequent upgrades',
+  ]}
+/>
+
+## Alternatives and comparisons
+
+| | RabbitMQ | Apache Kafka | Amazon SQS | NATS JetStream | Redis Streams | Azure Service Bus |
+|---|---|---|---|---|---|---|
+| Model | Queues with routing; streams | Partitioned log | Managed queue | Subjects with persisted streams | Log inside Redis | Managed queues and topics |
+| Message after consume | Deleted (queues) | Kept until retention | Deleted | Configurable | Kept until trimmed | Deleted |
+| Per-message ack, retry, DLQ | Yes | No (offsets) | Yes | Yes | Partial (pending list) | Yes |
+| Routing | Exchanges and bindings | Topic and partition | None (use SNS) | Subject wildcards | None | Filters on topics |
+| Ordering | Per queue | Per partition | FIFO queues only | Per stream | Per stream | Sessions |
+| Throughput | Tens of thousands per queue | Millions per cluster | Very high, managed | High | High, memory bound | Managed tiers |
+| Best for | Work queues, commands, routing | Event streaming, replay, analytics | Serverless AWS apps | Lightweight cloud-native messaging | Small apps already on Redis | Azure enterprise apps |
+
+Pick **RabbitMQ** when the unit of work is a message that must be processed once (with retries), routed flexibly, and acked. Pick **Kafka** when many consumers need the same event history, replay matters, or volumes reach millions per second. Many systems, like ShopNow, use both.
+
+## Market today and the future
+
+RabbitMQ is one of the two most widely run open source messaging systems, alongside Kafka, and the default choice for task queues in the Java, Python (Celery), Ruby, .NET and PHP worlds. Kafka has taken most of the "event streaming" use cases since the late 2010s, and cloud queues (SQS, Pub/Sub, Service Bus) have taken many new cloud-native projects, but RabbitMQ remains the general-purpose broker inside companies, especially where work must be routed and acknowledged per message.
+
+The direction of the project since 4.0:
+
+- **Raft everywhere**: quorum queues for data and Khepri for metadata, which ended the old network-partition problems.
+- **AMQP 1.0** as a core protocol, with new client libraries and stronger interoperability with other brokers and cloud services.
+- **Quorum queues taking over classic features**: priorities and delayed retries (4.3), native delayed messages (4.4), consumer timeouts per queue.
+- **Streams** for replay and large fan-out without a second system.
+- **Broadcom stewardship**: the core team continues to develop the open source broker, but public patches only cover the latest series, and features such as warm-standby replication, JMS and automatic leader migration are commercial. Some users answered by moving to managed services or alternatives such as LavinMQ; most simply upgrade more often.
+
+## References
+
+- [RabbitMQ documentation](https://www.rabbitmq.com/docs) and [release information](https://www.rabbitmq.com/release-information)
+- [RabbitMQ 4.4 highlights](https://www.rabbitmq.com/blog/2026/10/20/rabbitmq-4.4-release), [4.3 highlights](https://www.rabbitmq.com/blog/2026/04/23/rabbitmq-4.3-release), [4.4.0 release notes](https://github.com/rabbitmq/rabbitmq-server/releases/tag/v4.4.0), [what's new in 4.0](https://www.rabbitmq.com/docs/whats-new)
+- [Quorum queues](https://www.rabbitmq.com/docs/quorum-queues), [streams](https://www.rabbitmq.com/docs/streams), [metadata store (Khepri)](https://www.rabbitmq.com/docs/metadata-store), [the road to Khepri as default](https://www.rabbitmq.com/blog/2025/09/01/6-khepri-default)
+- [Publisher confirms and consumer acknowledgements](https://www.rabbitmq.com/docs/confirms), [consumer prefetch](https://www.rabbitmq.com/docs/consumer-prefetch), [memory alarms](https://www.rabbitmq.com/docs/memory), [disk alarms](https://www.rabbitmq.com/docs/disk-alarms), [flow control](https://www.rabbitmq.com/docs/flow-control)
+- [New community support policy (2024)](https://www.rabbitmq.com/blog/2024/05/31/new-community-support-policy)
+- [Java client API guide](https://www.rabbitmq.com/client-libraries/java-api-guide), [Spring AMQP 4.2 what's new](https://docs.spring.io/spring-amqp/reference/whats-new.html), [Spring AMQP connection factories](https://docs.spring.io/spring-amqp/reference/4.2/amqp/connections.html), [container attributes](https://docs.spring.io/spring-amqp/reference/4.2/amqp/containerAttributes.html), [Spring Boot 4.2 dependency versions](https://docs.spring.io/spring-boot/4.2/appendix/dependency-versions/coordinates.html)
+- [CircleCI postmortem, May 21 2021](https://discuss.circleci.com/t/postmortem-may-21-2021-delay-in-starting-docker-jobs-machine-remote-docker-environments-blocked/40274)
+- [TeamCity Cloud outage postmortem, July 1 2022](https://blog.jetbrains.com/teamcity/2022/07/july-1-teamcity-cloud-outage-postmortem/)
+- [GHSA-cfvg-5q96-8mhm: unauthenticated OAuth2 token-endpoint proxy](https://github.com/rabbitmq/rabbitmq-server/security/advisories/GHSA-cfvg-5q96-8mhm)
+- [Amazon MQ: RabbitMQ 4.2](https://docs.aws.amazon.com/amazon-mq/latest/developer-guide/rabbitmq-42.html)
+- [Diego Ongaro and John Ousterhout, "In Search of an Understandable Consensus Algorithm" (Raft), 2014](https://raft.github.io/raft.pdf)
+- Our measurements: `scripts/experiments/rabbitmq` (RabbitMQ 3.12.1, PerfTest 2.22.1, amqp-client 5.37.1, Java 21)

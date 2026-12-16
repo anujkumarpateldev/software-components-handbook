@@ -367,6 +367,8 @@ a:hover .sm-node:not(.on) .sm-box { stroke: var(--accent); }
 .fx-lane.busy .fx-lane-bar { fill: color-mix(in srgb, var(--fg) 35%, var(--card)); stroke: none; }
 .fx-lane.held .fx-lane-bar { stroke: color-mix(in srgb, var(--bad) 50%, transparent); }
 .fx-lane.mine .fx-lane-bar { fill: var(--accent); stroke: none; }
+.fx-slot.full.res { fill: color-mix(in srgb, var(--good) 55%, var(--card)); stroke: var(--good); }
+.fx-lane.busy .fx-lane-bar.heavy { fill: color-mix(in srgb, var(--accent) 70%, var(--card)); }
 .fx-lane.mine .lane { fill: var(--accent); font-weight: 800; }
 .fx-hatch-bg { fill: color-mix(in srgb, var(--bad) 9%, var(--card)); }
 .fx-hatch-line { stroke: color-mix(in srgb, var(--bad) 55%, transparent); stroke-width: 3; }

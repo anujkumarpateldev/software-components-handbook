@@ -1,0 +1,11 @@
+Java 21.0.13.1, amqp-client 5.37.1, 2 CPUs visible, 1 KB persistent messages, durable classic queue
+Publish, no confirms (fire and forget)                         31,378 msg/s
+Publish, waitForConfirms after every message                    1,391 msg/s
+Publish, waitForConfirms after each batch of 100               15,081 msg/s
+Publish, async confirms, up to 1000 in flight                  20,337 msg/s
+New connection + channel for every message (anti-pattern)         192 msg/s
+Consume, manual ack, prefetch 1                                 6,301 msg/s
+Consume, manual ack, prefetch 10                               18,166 msg/s
+Consume, manual ack, prefetch 100                              24,936 msg/s
+Consume, manual ack, prefetch 1000                             27,143 msg/s
+Consume, auto-ack (no prefetch limit)                          41,203 msg/s
