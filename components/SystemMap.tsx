@@ -13,7 +13,7 @@
 
 type NodeId =
   | 'client' | 'dns' | 'cdn' | 'lb' | 'nginx' | 'gateway'
-  | 'orders' | 'users' | 'payments' | 'redis' | 'db' | 'kafka' | 'idp' | 'obs';
+  | 'orders' | 'users' | 'payments' | 'redis' | 'rabbitmq' | 'db' | 'kafka' | 'idp' | 'obs';
 
 interface NodeDef { label: string; sub: string; topic?: string }
 
@@ -28,6 +28,7 @@ const NODES: Record<NodeId, NodeDef> = {
   users: { label: 'Users', sub: 'Spring Boot · Tomcat', topic: 'tomcat' },
   payments: { label: 'Payments', sub: 'Spring Boot · Tomcat', topic: 'tomcat' },
   redis: { label: 'Redis', sub: 'Cache · sessions', topic: 'redis' },
+  rabbitmq: { label: 'RabbitMQ', sub: 'Jobs · emails', topic: 'rabbitmq' },
   db: { label: 'PostgreSQL', sub: 'Orders · users' },
   kafka: { label: 'Kafka', sub: 'Order events', topic: 'kafka' },
   idp: { label: 'Identity provider', sub: 'OAuth 2.0 · OIDC' },
@@ -217,7 +218,7 @@ function Flow({ highlight }: { highlight: NodeId[] }) {
 /* ------------------------ Template B: layered stack ------------------------ */
 
 function Stack({ highlight }: { highlight: NodeId[] }) {
-  const W = 156, H = 58;
+  const W = 156, H = 58, DW = 144;
   const tiers = [
     { label: 'Clients', y: 30, h: 84 },
     { label: 'Edge', y: 122, h: 96 },
@@ -236,9 +237,11 @@ function Stack({ highlight }: { highlight: NodeId[] }) {
     orders: { x: colX[0], y: 384, w: W, h: H },
     users: { x: colX[1], y: 384, w: W, h: H },
     payments: { x: colX[2], y: 384, w: W, h: H },
-    redis: { x: colX[0], y: 500, w: W, h: H },
-    db: { x: colX[1], y: 500, w: W, h: H },
-    kafka: { x: colX[2], y: 500, w: W, h: H },
+    // Data row: four narrower boxes. Redis and Kafka stay under the service that uses them.
+    redis: { x: colX[0] + 6, y: 500, w: DW, h: H },
+    rabbitmq: { x: 356, y: 500, w: DW, h: H },
+    db: { x: 520, y: 500, w: DW, h: H },
+    kafka: { x: colX[2] + 6, y: 500, w: DW, h: H },
     idp: { x: 896, y: 262, w: 144, h: H },
     obs: { x: 896, y: 384, w: 144, h: H },
   };
@@ -250,6 +253,7 @@ function Stack({ highlight }: { highlight: NodeId[] }) {
   const right = (id: NodeId) => B[id]!.x + B[id]!.w;
   const left = (id: NodeId) => B[id]!.x - 2;
   const busY = 352;
+  const dataBus = 471;
   const routes: Route[] = [
     { nodes: ['client', 'dns'], pts: [[cx('client'), bot('client')], [cx('client'), 122], [cx('dns'), 122], [cx('dns'), top('dns')]], dashed: true, label: 'lookup', labelAt: [cx('dns') + 40, 116] },
     { nodes: ['client', 'cdn'], pts: [[cx('client'), bot('client')], [cx('client'), 122], [cx('cdn'), 122], [cx('cdn'), top('cdn')]], label: 'HTTPS', labelAt: [cx('cdn') - 40, 116], step: 1, stepAt: [cx('client'), 122] },
@@ -260,7 +264,8 @@ function Stack({ highlight }: { highlight: NodeId[] }) {
     { nodes: ['gateway', 'users'], pts: [[cx('gateway'), bot('gateway')], [cx('gateway'), busY], [cx('users'), busY], [cx('users'), top('users')]], label: 'route', labelAt: [cx('users') + 120, busY - 7], step: 5, stepAt: [cx('users') + 60, busY] },
     { nodes: ['gateway', 'payments'], pts: [[cx('gateway'), bot('gateway')], [cx('payments'), top('payments')]] },
     { nodes: ['orders', 'redis'], pts: [[cx('orders'), bot('orders')], [cx('redis'), top('redis')]] },
-    { nodes: ['users', 'db'], pts: [[cx('users'), bot('users')], [cx('db'), top('db')]], label: 'SQL', labelAt: [cx('users') + 22, (bot('users') + top('db')) / 2 + 4], step: 6, stepAt: [cx('users') - 22, (bot('users') + top('db')) / 2] },
+    { nodes: ['orders', 'rabbitmq'], pts: [[cx('orders') + 40, bot('orders')], [cx('orders') + 40, dataBus], [cx('rabbitmq'), dataBus], [cx('rabbitmq'), top('rabbitmq')]], label: 'jobs', labelAt: [cx('rabbitmq') - 34, dataBus - 6] },
+    { nodes: ['users', 'db'], pts: [[cx('users'), bot('users')], [cx('users'), dataBus], [cx('db'), dataBus], [cx('db'), top('db')]], label: 'SQL', labelAt: [cx('db') - 30, dataBus - 6], step: 6, stepAt: [cx('users') + 26, dataBus] },
     { nodes: ['payments', 'kafka'], pts: [[cx('payments'), bot('payments')], [cx('kafka'), top('kafka')]] },
     { nodes: ['gateway', 'idp'], pts: [[right('gateway'), midY('gateway')], [left('idp'), midY('idp')]], dashed: true, label: 'JWKS', labelAt: [(right('gateway') + left('idp')) / 2, midY('gateway') - 9] },
     { nodes: ['payments', 'obs'], pts: [[right('payments'), midY('payments')], [left('obs'), midY('obs')]], dashed: true, label: 'traces', labelAt: [(right('payments') + left('obs')) / 2, midY('payments') - 9] },

@@ -107,6 +107,13 @@ categories:
         summary: Commit log, partitions, replication, consumer groups, KRaft.
         status: planned
         wave: 2
+      - id: rabbitmq
+        name: RabbitMQ
+        summary: Exchanges and routing, queue types, acks and prefetch, confirms, quorum queues, flow control.
+        status: drafting
+        wave: 2
+        minutes: 55
+        updated: 2026-12-16
 
   - id: cloud-infrastructure
     color: "#12a5b8"

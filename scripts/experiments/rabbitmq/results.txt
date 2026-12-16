@@ -1,0 +1,47 @@
+RabbitMQ 3.12.1 | PerfTest 2.22.1 | broker on CPUs 0-1, load on CPUs 2-3 | 2026-12-16
+# Throughput: 1 producer, 1 consumer, 1 KB messages, 20 s, one node on 2 cores
+  classic, transient, auto-ack                                   sent  49,066/s  received  49,066/s  p50 15.15 ms  p95 213.28 ms  p99 395.37 ms
+  classic, transient, confirms (1000 in flight), manual ack, prefetch 1000 sent  30,980/s  received  30,962/s  p50 42.77 ms  p95 61.68 ms  p99 71.89 ms
+  classic durable, persistent, confirms, manual ack, prefetch 1000 sent  18,071/s  received  18,071/s  p50 21.38 ms  p95 38.49 ms  p99 53.90 ms
+  quorum (1 node), confirms, manual ack, prefetch 1000           sent  23,465/s  received  23,464/s  p50 22.71 ms  p95 31.55 ms  p99 37.31 ms
+  stream (1 node), confirms, prefetch 1000                       sent  33,268/s  received  33,243/s  p50 29.53 ms  p95 49.18 ms  p99 60.01 ms
+  classic, persistent, confirms, prefetch 1 (consumer bound)     sent  19,695/s  received     984/s  p50 11196.69 ms  p95 18377.98 ms  p99 19012.12 ms
+# Latency at a steady 1,000 msg/s, 1 KB, 30 s, one node
+  classic, transient, auto-ack                                   sent   1,016/s  received   1,016/s  p50 0.37 ms  p95 1.01 ms  p99 9.13 ms
+  classic durable, persistent, confirms, manual ack              sent   1,029/s  received   1,029/s  p50 0.33 ms  p95 0.75 ms  p99 59.77 ms
+  quorum (1 node), confirms, manual ack                          sent   1,014/s  received   1,014/s  p50 0.62 ms  p95 1.28 ms  p99 2.92 ms
+# Three nodes on the same 2 cores (loopback network): replication cost, 1 KB
+  cluster: ['rabbit1@localhost', 'rabbit2@localhost', 'rabbit3@localhost']
+  classic on one node, persistent, confirms, max rate            sent  18,947/s  received  18,936/s  p50 20.79 ms  p95 35.94 ms  p99 43.35 ms
+  quorum, 3 replicas, confirms, max rate                         sent  13,973/s  received  13,961/s  p50 66.50 ms  p95 87.55 ms  p99 177.95 ms
+  quorum, 3 replicas, steady 1,000 msg/s                         sent   1,000/s  received   1,000/s  p50 1.48 ms  p95 3.56 ms  p99 20.06 ms
+  classic on one node, steady 1,000 msg/s                        sent   1,006/s  received   1,006/s  p50 0.38 ms  p95 0.81 ms  p99 6.06 ms
+  quorum queue members: ['q3l\tquorum\t[rabbit1@localhost, rabbit3@localhost, rabbit2@localhost]', 'q3\tquorum\t[rabbit1@localhost, rabbit3@localhost, rabbit2@localhost]']
+# Backlog: 1,000,000 persistent 1 KB messages, no consumer, then one consumer drains it
+  classic: published at 22,776/s; node memory 157 -> 222 MB; queue ['b-classic\t1000000\t2918344']; data dir 1183 MB
+  classic: drained at 37,807/s
+  quorum: published at 30,790/s; node memory 241 -> 1316 MB; queue ['b-quorum\t1000000\t35418756']; data dir 1283 MB
+  quorum: drained at 52,912/s
+# Flow control: producer at 5,000 msg/s; a disk alarm blocks every publisher from 10 s to 20 s
+    1.0 s  sent  5,025/s  received  5,025/s
+    2.0 s  sent  5,006/s  received  5,005/s
+    3.0 s  sent  5,000/s  received  5,000/s
+    4.0 s  sent  5,000/s  received  5,000/s
+    5.0 s  sent  5,005/s  received  5,005/s
+    6.0 s  sent  5,000/s  received  5,000/s
+    7.0 s  sent  5,000/s  received  5,000/s
+    8.0 s  sent  5,005/s  received  5,005/s
+    9.0 s  sent  5,005/s  received  4,997/s
+   10.0 s  sent  4,854/s  received  4,454/s
+   11.0 s  sent    275/s  received      0/s
+   21.0 s  sent    802/s  received    870/s
+   22.0 s  sent  5,000/s  received  4,999/s
+   23.0 s  sent  5,005/s  received  5,006/s
+   24.0 s  sent  5,000/s  received  5,001/s
+   25.0 s  sent  5,000/s  received  4,999/s
+   26.0 s  sent  5,005/s  received  5,005/s
+   27.0 s  sent  5,005/s  received  5,005/s
+   28.0 s  sent  5,005/s  received  5,005/s
+   29.0 s  sent  5,000/s  received  5,001/s
+   30.0 s  sent  5,005/s  received  5,004/s
+  alarms in log: 5
