@@ -136,3 +136,95 @@ categories:
         summary: Edge caching, anycast, cache keys, invalidation.
         status: planned
         wave: 2
+
+  - id: concepts
+    color: "#d6409f"
+    short: Concepts
+    name: Concepts
+    description: The ideas many components share, from the system calls up to how to use them in your own software.
+    topics:
+      - id: event-loop
+        name: Event Loop and I/O Multiplexing
+        summary: One thread serving thousands of sockets. Blocking vs non-blocking I/O, select, poll, epoll and kqueue from the kernel's side, building your own loop, and how Redis, Nginx, Node.js, Netty and asyncio use it.
+        status: planned
+        wave: 2
+      - id: async-io
+        name: Async I/O and io_uring
+        summary: Completion-based I/O (the proactor model), io_uring's shared rings, Windows IOCP, and why it is faster than readiness for disks and many small calls.
+        status: planned
+        wave: 2
+      - id: concurrency-models
+        name: Threads, Processes and Concurrency Models
+        summary: Thread per request, prefork, worker pools, green and virtual threads, goroutines and actors, with what each costs in memory and context switches.
+        status: planned
+        wave: 2
+      - id: coroutines
+        name: Coroutines and async/await
+        summary: How languages turn callbacks into straight-line code on top of an event loop, from JavaScript promises to Kotlin, Rust futures and Java virtual threads.
+        status: planned
+        wave: 2
+      - id: zero-copy
+        name: Zero-Copy I/O
+        summary: sendfile, splice, mmap and kernel TLS, why copies and context switches cost so much, and how Kafka and Nginx avoid them.
+        status: planned
+        wave: 2
+      - id: page-cache-fsync
+        name: Page Cache, fsync and Durability
+        summary: What a write really does, dirty pages and writeback, fsync and O_DIRECT, and how databases and brokers decide when data is safe.
+        status: planned
+        wave: 2
+      - id: write-ahead-log
+        name: Write-Ahead and Append-Only Logs
+        summary: Why sequential logs sit under PostgreSQL, Kafka, Redis AOF and etcd, plus segments, compaction and replay.
+        status: planned
+        wave: 2
+      - id: fork-copy-on-write
+        name: fork and Copy-on-Write
+        summary: How the kernel shares pages between processes until one writes, and how Redis snapshots depend on it.
+        status: planned
+        wave: 2
+      - id: memory-allocators
+        name: Memory Allocators and Fragmentation
+        summary: malloc, arenas, jemalloc and tcmalloc, why RSS grows while data shrinks, and how long-running servers fight fragmentation.
+        status: planned
+        wave: 2
+      - id: ring-buffers
+        name: Ring Buffers and Lock-Free Queues
+        summary: Single-producer queues, memory barriers and false sharing, from the LMAX Disruptor to NIC queues and io_uring.
+        status: planned
+        wave: 2
+      - id: timers
+        name: Timers and Timeouts
+        summary: Timer wheels, heaps and the kernel's hrtimers, and how servers track millions of idle timeouts cheaply.
+        status: planned
+        wave: 2
+      - id: backpressure
+        name: Backpressure and Flow Control
+        summary: What happens when producers are faster than consumers, from TCP windows to Reactive Streams, RabbitMQ credit flow and bounded queues.
+        status: planned
+        wave: 2
+      - id: connection-pooling
+        name: Connection Pooling
+        summary: Why connections are expensive, how pools size and validate them, and the outages a wrong pool size causes.
+        status: planned
+        wave: 2
+      - id: caching-eviction
+        name: Caching and Eviction Policies
+        summary: Cache-aside, write-through, TTLs, LRU, LFU and their approximations, and stampedes.
+        status: planned
+        wave: 2
+      - id: rate-limiting
+        name: Rate Limiting Algorithms
+        summary: Token bucket, leaky bucket, fixed and sliding windows, and doing it across many servers.
+        status: planned
+        wave: 2
+      - id: consistent-hashing
+        name: Consistent Hashing and Sharding
+        summary: Spreading keys across nodes so few move when nodes change, with hash rings, virtual nodes and Redis Cluster's hash slots.
+        status: planned
+        wave: 2
+      - id: consensus-raft
+        name: Replication and Consensus (Raft)
+        summary: Leaders, terms, quorums and logs, and how etcd and Kafka KRaft agree on one truth.
+        status: planned
+        wave: 2

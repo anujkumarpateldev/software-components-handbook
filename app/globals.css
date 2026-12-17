@@ -215,6 +215,12 @@ a.card:hover { transform: translateY(-2px); box-shadow: 0 6px 0 var(--shadow); }
 .prose .dd-title { margin: 2px 0 4px; font-size: 22px; }
 .dd-question { margin: 0 0 8px; color: var(--muted); font-style: italic; }
 .deepdive .diagram { box-shadow: none; }
+.usedby { margin: 18px 0; padding: 16px 18px; border-radius: var(--radius); background: var(--card); border: 1px solid var(--line); }
+.usedby-head { font-size: 11.5px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin-bottom: 10px; }
+.usedby-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+.prose .usedby-item, .usedby-item { display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); color: var(--fg); text-decoration: none; font-size: 14px; }
+.usedby-item span { color: var(--muted); font-size: 13.5px; }
+a.usedby-item:hover { border-color: var(--fg); }
 .diagram-tabs { margin: 18px 0; }
 .dt-bar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: -10px; position: relative; z-index: 1; }
 .dt-bar button { cursor: pointer; border: 1px solid var(--line); background: var(--bg); border-radius: 12px 12px 0 0; padding: 7px 16px; font-weight: 800; font-size: 13.5px; color: var(--muted); }
