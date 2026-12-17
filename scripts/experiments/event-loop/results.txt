@@ -1,0 +1,44 @@
+
+# run 2026-12-17 20:46, kernel 6.18.44-fc-v2771, 4 vCPUs
+
+## models: 50 active connections, 64-byte ping-pong, server on one core (median of 3)
+epoll     req/s 162209  p50 284 us  p99 585 us  p99.9 970 us  (conns 50, idle 0, msg 64 B)  server CPU 100%
+epoll-et  req/s 144260  p50 343 us  p99 521 us  p99.9 1261 us  (conns 50, idle 0, msg 64 B)  server CPU 99%
+threads   req/s 83739  p50 583 us  p99 1580 us  p99.9 2934 us  (conns 50, idle 0, msg 64 B)  server CPU 99%
+poll      req/s 100604  p50 482 us  p99 1029 us  p99.9 1927 us  (conns 50, idle 0, msg 64 B)  server CPU 100%
+select    req/s 102333  p50 482 us  p99 1015 us  p99.9 1397 us  (conns 50, idle 0, msg 64 B)  server CPU 99%
+
+## memory: 10,000 open connections (9,990 idle + 10 active)
+epoll    RSS 1.8 MB, threads 1, kernel stacks +0.1 MB  | req/s 145338  p50 59 us  p99 153 us  p99.9 201 us  (conns 10, idle 9990, msg 64 B)
+threads  RSS 227.6 MB, threads 9527, kernel stacks +148.9 MB  | req/s 89121  p50 113 us  p99 290 us  p99.9 478 us  (conns 10, idle 9990, msg 64 B)
+
+## slow handler: every message costs 1 ms of blocking work on the loop
+  1 conns: req/s 863  p50 1144 us  p99 1344 us  p99.9 2749 us  (conns 1, idle 0, msg 64 B)
+ 10 conns: req/s 905  p50 9917 us  p99 20340 us  p99.9 21179 us  (conns 10, idle 0, msg 64 B)
+ 50 conns: req/s 903  p50 54657 us  p99 107172 us  p99.9 111519 us  (conns 50, idle 0, msg 64 B)
+
+## loops: one event loop vs two (SO_REUSEPORT, one process per core), 100 connections
+1 loop(s): req/s 164164  p50 583 us  p99 1167 us  p99.9 1764 us  (conns 100, idle 0, msg 64 B)
+2 loop(s): req/s 398850  p50 233 us  p99 563 us  p99.9 1486 us  (conns 100, idle 0, msg 64 B)
+
+## herd: 4 worker processes, 2,000 connections, 1 ms apart (herd.c)
+shared     w0:372 w1:132 w2:429 w3:1067  | wakeups 7959 for 2000 accepts (3.98 per connection), empty accepts 5959
+exclusive  w0:1994 w1:6 w2:0 w3:0  | wakeups 2001 for 2000 accepts (1.00 per connection), empty accepts 1
+reuseport  w0:501 w1:512 w2:492 w3:495  | wakeups 2000 for 2000 accepts (1.00 per connection), empty accepts 0
+
+## idle (from the first run, run 2026-12-17 20:33, kernel 6.18.44-fc-v2771, 4 vCPUs; echo_epoll then used a 16 KB buffer per connection, which affects memory, not these numbers)
+select  idle      0: req/s 113741  p50 78 us  p99 227 us  p99.9 808 us  (conns 10, idle 0, msg 64 B)  server CPU 99%
+select  idle    900: req/s 33150  p50 307 us  p99 480 us  p99.9 652 us  (conns 10, idle 900, msg 64 B)  server CPU 93%
+poll    idle      0: req/s 113242  p50 78 us  p99 174 us  p99.9 223 us  (conns 10, idle 0, msg 64 B)  server CPU 100%
+poll    idle   1000: req/s 35433  p50 261 us  p99 500 us  p99.9 1175 us  (conns 10, idle 1000, msg 64 B)  server CPU 92%
+poll    idle  10000: req/s 3552  p50 3079 us  p99 4405 us  p99.9 5443 us  (conns 10, idle 10000, msg 64 B)  server CPU 92%
+epoll   idle      0: req/s 130916  p50 64 us  p99 242 us  p99.9 382 us  (conns 10, idle 0, msg 64 B)  server CPU 99%
+epoll   idle   1000: req/s 126836  p50 68 us  p99 172 us  p99.9 285 us  (conns 10, idle 1000, msg 64 B)  server CPU 93%
+epoll   idle  10000: req/s 124240  p50 69 us  p99 180 us  p99.9 367 us  (conns 10, idle 10000, msg 64 B)  server CPU 93%
+
+## waitcost: one wait call, 1 of N eventfds ready (taskset -c 1 ./waitcost 10 100 1000 10000)
+     fds    select ns      poll ns     epoll ns
+      10          261          169          165
+     100          844          585          160
+    1000         6889         4228          161
+   10000  n/a (>1024)       140920          159

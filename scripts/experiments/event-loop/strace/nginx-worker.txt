@@ -1,0 +1,10 @@
+20:45:51.742061 epoll_wait(7, [{events=EPOLLIN, data={u32=3216654352, u64=139873121615888}}], 512, -1) = 1
+20:45:52.454484 accept4(4, {sa_family=AF_INET, sin_port=htons(36626), sin_addr=inet_addr("127.0.0.1")}, [112 => 16], SOCK_NONBLOCK) = 5
+20:45:52.454599 epoll_ctl(7, EPOLL_CTL_ADD, 5, {events=EPOLLIN|EPOLLRDHUP|EPOLLET, data={u32=3216654832, u64=139873121616368}}) = 0
+20:45:52.454659 epoll_wait(7, [{events=EPOLLIN, data={u32=3216654832, u64=139873121616368}}], 512, 60000) = 1
+20:45:52.454813 recvfrom(5, "GET / HTTP/1.1\r\nHost: localhost:"..., 1024, 0, NULL, NULL) = 77
+20:45:52.455127 writev(5, [{iov_base="HTTP/1.1 200 OK\r\nServer: nginx/1"..., iov_len=156}, {iov_base="hi\n", iov_len=3}], 2) = 159
+20:45:52.455354 epoll_wait(7, [{events=EPOLLIN|EPOLLRDHUP, data={u32=3216654832, u64=139873121616368}}], 512, 75000) = 1
+20:45:52.455432 recvfrom(5, "", 1024, 0, NULL, NULL) = 0
+20:45:52.455499 close(5)                = 0
+20:45:52.455578 epoll_wait(7,  <detached ...>

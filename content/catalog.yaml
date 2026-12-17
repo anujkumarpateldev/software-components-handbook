@@ -145,9 +145,11 @@ categories:
     topics:
       - id: event-loop
         name: Event Loop and I/O Multiplexing
-        summary: One thread serving thousands of sockets. Blocking vs non-blocking I/O, select, poll, epoll and kqueue from the kernel's side, building your own loop, and how Redis, Nginx, Node.js, Netty and asyncio use it.
-        status: planned
+        summary: One thread serving thousands of sockets. Blocking vs non-blocking I/O, select, poll, epoll and kqueue from the kernel's side, building your own loop, and how Redis, Nginx, Node.js, Netty, asyncio and Go use it.
+        status: drafting
         wave: 2
+        minutes: 60
+        updated: 2026-12-17
       - id: async-io
         name: Async I/O and io_uring
         summary: Completion-based I/O (the proactor model), io_uring's shared rings, Windows IOCP, and why it is faster than readiness for disks and many small calls.

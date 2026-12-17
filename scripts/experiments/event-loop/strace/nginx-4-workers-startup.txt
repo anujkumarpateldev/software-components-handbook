@@ -1,0 +1,31 @@
+23212 epoll_ctl(7, EPOLL_CTL_ADD, 8, {events=EPOLLIN|EPOLLET, data={u32=1750193120, u64=94465260901344}}) = 0
+23212 epoll_ctl(7, EPOLL_CTL_ADD, 9, {events=EPOLLIN|EPOLLRDHUP|EPOLLET, data={u32=1750193120, u64=94465260901344}}) = 0
+23214 epoll_ctl(11, EPOLL_CTL_ADD, 12, {events=EPOLLIN|EPOLLET, data={u32=1750193120, u64=94465260901344}}) = 0
+23214 epoll_ctl(11, EPOLL_CTL_ADD, 13, {events=EPOLLIN|EPOLLRDHUP|EPOLLET, data={u32=1750193120, u64=94465260901344}}) = 0
+23212 epoll_ctl(7, EPOLL_CTL_ADD, 4, {events=EPOLLIN|EPOLLEXCLUSIVE, data={u32=45772816, u64=140226433019920}} <unfinished ...>
+23213 epoll_ctl(9, EPOLL_CTL_ADD, 10, {events=EPOLLIN|EPOLLET, data={u32=1750193120, u64=94465260901344}} <unfinished ...>
+23212 <... epoll_ctl resumed>)          = 0
+23213 <... epoll_ctl resumed>)          = 0
+23212 epoll_ctl(7, EPOLL_CTL_ADD, 6, {events=EPOLLIN|EPOLLRDHUP, data={u32=45773056, u64=140226433020160}} <unfinished ...>
+23213 epoll_ctl(9, EPOLL_CTL_ADD, 11, {events=EPOLLIN|EPOLLRDHUP|EPOLLET, data={u32=1750193120, u64=94465260901344}} <unfinished ...>
+23212 <... epoll_ctl resumed>)          = 0
+23213 <... epoll_ctl resumed>)          = 0
+23214 epoll_ctl(11, EPOLL_CTL_ADD, 4, {events=EPOLLIN|EPOLLEXCLUSIVE, data={u32=45772816, u64=140226433019920}}) = 0
+23215 epoll_ctl(13, EPOLL_CTL_ADD, 14, {events=EPOLLIN|EPOLLET, data={u32=1750193120, u64=94465260901344}}) = 0
+23215 epoll_ctl(13, EPOLL_CTL_ADD, 15, {events=EPOLLIN|EPOLLRDHUP|EPOLLET, data={u32=1750193120, u64=94465260901344}}) = 0
+23214 epoll_ctl(11, EPOLL_CTL_ADD, 10, {events=EPOLLIN|EPOLLRDHUP, data={u32=45773056, u64=140226433020160}}) = 0
+23213 epoll_ctl(9, EPOLL_CTL_ADD, 4, {events=EPOLLIN|EPOLLEXCLUSIVE, data={u32=45772816, u64=140226433019920}} <unfinished ...>
+23215 epoll_ctl(13, EPOLL_CTL_ADD, 4, {events=EPOLLIN|EPOLLEXCLUSIVE, data={u32=45772816, u64=140226433019920}} <unfinished ...>
+23213 <... epoll_ctl resumed>)          = 0
+23215 <... epoll_ctl resumed>)          = 0
+23213 epoll_ctl(9, EPOLL_CTL_ADD, 8, {events=EPOLLIN|EPOLLRDHUP, data={u32=45773056, u64=140226433020160}}) = 0
+23215 epoll_ctl(13, EPOLL_CTL_ADD, 12, {events=EPOLLIN|EPOLLRDHUP, data={u32=45773056, u64=140226433020160}}) = 0
+23211 --- SIGTERM {si_signo=SIGTERM, si_code=SI_USER, si_pid=23216, si_uid=0} ---
+23213 +++ exited with 0 +++
+23212 +++ exited with 0 +++
+23211 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=23213, si_uid=65534, si_status=0, si_utime=0, si_stime=0} ---
+23215 +++ exited with 0 +++
+23214 +++ exited with 0 +++
+23211 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=23215, si_uid=65534, si_status=0, si_utime=0, si_stime=0} ---
+23211 --- SIGIO {si_signo=SIGIO, si_code=SI_KERNEL} ---
+23211 +++ exited with 0 +++

@@ -1,0 +1,16 @@
+23255 20:46:12.298445 epoll_wait(3, [{events=EPOLLIN, data={u32=6, u64=6}}], 2, -1) = 1
+23255 20:46:12.821088 accept4(6, {sa_family=AF_INET, sin_port=htons(37362), sin_addr=inet_addr("127.0.0.1")}, [16], SOCK_CLOEXEC) = 7
+23255 20:46:12.824935 accept4(6, 0x7ffe4cbf9938, [16], SOCK_CLOEXEC) = -1 EAGAIN (Resource temporarily unavailable)
+23255 20:46:12.825281 epoll_wait(3, [], 2, 0) = 0
+23255 20:46:12.825695 epoll_wait(3, [], 2, 0) = 0
+23255 20:46:12.825834 epoll_ctl(3, EPOLL_CTL_ADD, 7, {events=EPOLLIN, data={u32=7, u64=7}}) = 0
+23255 20:46:12.825966 epoll_wait(3, [{events=EPOLLIN, data={u32=7, u64=7}}], 3, 0) = 1
+23255 20:46:12.826141 recvfrom(7, "ping", 262144, 0, NULL, NULL) = 4
+23255 20:46:12.826393 epoll_wait(3, [], 3, 0) = 0
+23255 20:46:12.826475 sendto(7, "ping", 4, 0, NULL, 0) = 4
+23255 20:46:12.826667 epoll_wait(3, [{events=EPOLLIN, data={u32=7, u64=7}}], 3, -1) = 1
+23255 20:46:12.828190 recvfrom(7, "", 262144, 0, NULL, NULL) = 0
+23255 20:46:12.828401 epoll_ctl(3, EPOLL_CTL_DEL, 7, 0x7ffe4cbf9984) = 0
+23255 20:46:12.828476 epoll_wait(3, [], 2, 0) = 0
+23255 20:46:12.828581 epoll_wait(3, [], 2, 0) = 0
+23255 20:46:12.828819 epoll_wait(3,  <detached ...>
