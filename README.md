@@ -26,7 +26,8 @@ npm run build      # static site in ./out
 |---|---|
 | `content/catalog.yaml` | Every category and topic. Add new topics here first. |
 | `content/topics/<id>.mdx` | One file per topic. Only topics with a file get a page. |
-| `content/topics/_template.mdx` | The section template every topic follows. |
+| `content/topics/_template.mdx` | The section template every component topic follows. |
+| `content/topics/_concept-template.mdx` | The section template for topics in the Concepts category (event loop, zero-copy, ...). |
 | `components/StepDiagram.tsx` | Interactive step-through sequence diagram with depth levels. |
 | `components/Sidebar.tsx`, `TopBar.tsx`, `Search.tsx` | App shell: topic sidebar with progress, ⌘K search, dark mode. |
 | `components/TopicLayout.tsx` | Topic banner, Tech / Internals / Experience progress cards, outline, mark as complete. |
@@ -37,7 +38,7 @@ npm run build      # static site in ./out
 ## Adding a topic
 
 1. Add the topic to `content/catalog.yaml` with `status: drafting`, `minutes` and `updated`.
-2. Copy `content/topics/_template.mdx` to `content/topics/<id>.mdx` and fill in every section.
+2. Copy `content/topics/_template.mdx` (or `_concept-template.mdx` for a Concepts topic) to `content/topics/<id>.mdx` and fill in every section.
 3. Use `<StepDiagram>` for the core flow, `<Incident>` for real outages, `<ProsCons>` for trade-offs.
 4. Set `status: published` when it is reviewed.
 

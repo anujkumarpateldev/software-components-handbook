@@ -16,8 +16,9 @@ const PILLARS: { id: Pillar; label: string; hint: string }[] = [
 
 /** Sections are grouped into the three pillars by the template's headings. */
 function pillarFor(id: string, prev: Pillar): Pillar {
-  if (id.startsWith('how-it-works') || id.startsWith('internals') || id.startsWith('in-java') || id.startsWith('advanced')) return 'internals';
-  if (id.startsWith('in-production')) return 'experience';
+  if (id.startsWith('how-it-works') || id.startsWith('internals') || id.startsWith('build-it-yourself') || id.startsWith('in-java') || id.startsWith('advanced')) return 'internals';
+  // "Who uses it and how" opens the Experience pillar in concept topics (see _concept-template.mdx).
+  if (id.startsWith('in-production') || id.startsWith('who-uses-it')) return 'experience';
   return prev;
 }
 

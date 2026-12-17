@@ -7,6 +7,8 @@
 
 ## Writing a topic
 - Copy `content/topics/_template.mdx` to `content/topics/<id>.mdx` and keep every section in order.
+  Topics in the Concepts category use `content/topics/_concept-template.mdx` instead: it adds
+  "Build it yourself" (runnable code in `scripts/experiments/<id>/`) and "Who uses it and how" (4 to 6 real technologies).
   Section headings drive the Tech / Internals / Experience grouping, so keep their names.
 - Update the topic in `content/catalog.yaml`: `status: drafting`, `minutes`, `updated`.
 - Audience: software engineers from beginner to expert. Go from the big picture down to OS and hardware,

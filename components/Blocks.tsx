@@ -74,3 +74,27 @@ export function CostBars({ unit, rows }: { unit: string; rows: { label: string; 
     </div>
   );
 }
+
+/** Concept topics: the technologies that use the concept, linking to their component topics. */
+export function UsedBy({ items }: { items: { name: string; how: string; topic?: string }[] }) {
+  return (
+    <div className="usedby">
+      <div className="usedby-head">Where you have already met this</div>
+      <div className="usedby-grid">
+        {items.map((it) => {
+          const body = (
+            <>
+              <strong>{it.name}</strong>
+              <span>{it.how}</span>
+            </>
+          );
+          return it.topic ? (
+            <a key={it.name} className="usedby-item" href={`../${it.topic}/`}>{body}</a>
+          ) : (
+            <div key={it.name} className="usedby-item">{body}</div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

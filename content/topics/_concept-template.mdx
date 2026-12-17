@@ -1,0 +1,142 @@
+{/*
+  CONCEPT TEMPLATE
+  For topics in the "Concepts" category: ideas that many components share, such as the event loop,
+  zero-copy or write-ahead logs. Component topics (Redis, Nginx, ...) use _template.mdx instead.
+  Copy this file to content/topics/<topic-id>.mdx (the id from catalog.yaml).
+  Files starting with "_" are not published.
+  Keep each section in order; write "Not applicable" rather than deleting one.
+
+  How a concept topic differs from a component topic:
+  - It explains one idea from first principles down to the system calls and the kernel's data structures.
+  - It has a "Build it yourself" section: a small working implementation the reader can run and extend,
+    so they know how to use the idea in their own software.
+  - It has a "Who uses it and how" section: 4 to 6 real technologies, each showing how it applies the idea,
+    linked to their component topics where those exist.
+
+  Examples below use the event loop topic; replace them with your concept.
+*/}
+
+export const tagline = 'One-sentence definition a beginner can repeat. Shown in the topic banner.';
+
+{/* Sections are grouped into pillars by their headings:
+    Tech = everything before "How it works"; Internals = "How it works", "Internals", "Build it yourself",
+    "In Java" and "Advanced deep dives"; Experience = "Who uses it and how" and everything after.
+    Keep these heading names. */}
+
+## TL;DR <Level of="beginner" />
+
+Five bullet points a reader should remember even if they read nothing else.
+(Event loop: one thread waits on many sockets at once, the kernel says which are ready, never block inside a handler.)
+
+## Why it exists <Level of="beginner" />
+
+The problem it solves, what people did before, and a short history with dates.
+(Event loop: one thread per connection, the C10K problem in 1999, select → poll → epoll in Linux 2.5.44 / 2.6, kqueue in FreeBSD 4.1.)
+
+## Mental model <Level of="beginner" />
+
+An everyday analogy first (a waiter with many tables), then one picture of the idea, then the vocabulary:
+a table of the terms the rest of the topic uses (file descriptor, readiness, blocking, callback, ...).
+
+Then `<UsedBy>` with the components in this handbook that rely on the concept, one line on how each uses it:
+
+```
+<UsedBy items={[
+  { name: 'Redis', topic: 'redis', how: 'One thread runs the ae loop over epoll for every client.' },
+  { name: 'Nginx', topic: 'nginx', how: 'Each worker process runs its own epoll loop.' },
+]} />
+```
+
+If it helps, add `<SystemMap variant="stack" highlight={[...]} />` with every ShopNow node that uses the concept.
+
+## How it works, step by step <Level of="intermediate" />
+
+An interactive `<StepDiagram>` that follows one unit of work through the concept
+(one request arriving at an event loop: packet in, socket ready, epoll_wait returns, handler runs, reply written).
+Each step offers depth levels: Big picture, API (what the program calls), OS / Kernel, Hardware.
+Where it helps, open with an anatomy figure (see `components/figures/`) of user space, the syscall boundary and the kernel.
+
+## Internals: kernel and hardware <Level of="expert" />
+
+The system calls one by one. For each call: its signature, what the kernel does inside it,
+which kernel data structures it touches, its cost (complexity and measured time), and its failure modes.
+(Event loop: epoll_create1, epoll_ctl, epoll_wait; the red-black tree of watched fds, the ready list,
+wait queues and the wakeup callback from the network stack; level- vs edge-triggered; EPOLLEXCLUSIVE.)
+
+Compare the same idea across operating systems in a table (Linux epoll, BSD/macOS kqueue, Windows IOCP, io_uring).
+
+### See it yourself
+
+A short lab the reader can run on Linux: `strace -f -e trace=...`, `perf trace`, `bpftrace` or `/proc` against
+a real program (`strace -p $(pidof redis-server)`), with the real output we captured and what each line means.
+Keep the scripts in `scripts/experiments/<topic-id>/`.
+
+## Build it yourself <Level of="intermediate" />
+
+Teach the reader to use the concept in their own software, in small runnable steps:
+
+1. **The smallest version that works**: about 100 lines (C for the syscalls, plus Python or Java when it helps),
+   e.g. an echo server with one epoll loop.
+2. **Make it correct**: each step adds one real-world concern and shows the bug it prevents
+   (non-blocking sockets, partial reads and writes, EAGAIN, closing fds, timers, signals).
+3. **Make it fast**: edge-triggered mode, batching, buffer reuse, one loop per core with SO_REUSEPORT.
+4. **Measure it**: load test against the blocking baseline, with `<CostBars>` and how it was measured.
+
+End with a checklist of rules ("never block in a handler", "move CPU work to a thread pool", ...)
+and when to use a library instead of writing your own (libuv, libevent, Netty, Tokio, asyncio).
+Keep the full code in `scripts/experiments/<topic-id>/`.
+
+## In Java <Level of="expert" />
+
+Only when it applies (write "Not applicable" otherwise):
+- Which JDK classes and libraries implement the concept (java.nio Selector, NIO.2 async channels, Netty, Vert.x, virtual threads).
+- What they call underneath on each OS (EPollSelectorImpl, KQueueSelectorImpl, Netty's native epoll and io_uring transports).
+- Heap vs direct buffers, copies, threads and GC pressure, with rough numbers.
+- JDK version history, key flags and system properties, and how to debug.
+- Limits compared to native implementations, and the workarounds.
+
+## Advanced deep dives <Level of="expert" />
+
+One or more `<DeepDive title="..." question="...">` blocks, each answering one "why" question an
+experienced engineer would ask (e.g. "Why is epoll O(1) when select is O(n)?", "What is the thundering herd?").
+Use `<DiagramTabs>` to compare two approaches side by side and `<CostBars>` for measured numbers.
+Where it fits, add a timeline figure: one lane per thread, showing who holds the work and for how long.
+
+## Who uses it and how <Level of="intermediate" />
+
+4 to 6 real technologies, one `###` subsection each, always with the same five points so they compare easily:
+- **Where**: the file or module in its source (e.g. Redis `src/ae.c` and `ae_epoll.c`).
+- **Calls**: which system calls or APIs it uses.
+- **Threads**: how many loops and threads, and what runs off the loop.
+- **Twist**: the one design choice that makes it different.
+- **Link**: its component topic in this handbook, if there is one.
+
+(Event loop: Redis, Nginx, Node.js / libuv, Java NIO and Netty, Python asyncio, Go's netpoller.)
+Finish with one comparison table across all of them.
+
+## In production <Level of="intermediate" />
+
+What to tune and watch when software built on the concept runs for real: OS limits and sysctls,
+settings in the tools above, the metrics that show trouble (event loop lag, run queue, CPU per core), and capacity numbers.
+
+## Variants and alternatives <Level of="intermediate" />
+
+The other ways to solve the same problem and when each wins, in a table
+(thread per connection, thread pools, virtual threads, io_uring and the proactor model, actors).
+
+## Common mistakes and incidents <Level of="expert" />
+
+Real outages and bugs caused by misusing the concept, using `<Incident>`, plus a short list of
+common mistakes and how to spot them (a blocking call on the loop, a slow handler, fd leaks).
+
+## Advantages and disadvantages
+
+Use `<ProsCons pros={[...]} cons={[...]} />`.
+
+## Market today and the future
+
+Where the concept is heading (e.g. io_uring adoption, virtual threads replacing reactive code).
+
+## References
+
+Man pages, kernel source and docs, papers, and the best talks and blog posts. Verify anything time-sensitive.

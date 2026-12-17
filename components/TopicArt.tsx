@@ -46,6 +46,13 @@ export default function TopicArt({ category }: { category: string }) {
         <path d="M60 116v14M75 116v14M90 116v14" opacity=".7" />
       </g>
     ),
+    concepts: (
+      <g {...common}>
+        <path d="M75 30a42 42 0 1 1-38 24" /><path d="M30 44l7 10 11-5" />
+        <circle cx="75" cy="72" r="6" />
+        <path d="M75 40v10M75 94v10M43 72h10M97 72h10" opacity=".7" />
+      </g>
+    ),
   };
   return (
     <svg className="topic-art" viewBox="0 0 150 140" aria-hidden="true">

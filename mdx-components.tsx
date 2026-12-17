@@ -1,6 +1,6 @@
 import type { MDXComponents } from 'mdx/types';
 import StepDiagram from '@/components/StepDiagram';
-import { Callout, CostBars, DeepDive, Incident, Level, ProsCons } from '@/components/Blocks';
+import { Callout, CostBars, DeepDive, Incident, Level, ProsCons, UsedBy } from '@/components/Blocks';
 import DiagramTabs from '@/components/DiagramTabs';
 import SystemMap from '@/components/SystemMap';
 import { TomcatAnatomy, TomcatTimeline } from '@/components/figures/TomcatInternals';
@@ -11,7 +11,7 @@ import { RabbitMQAnatomy, RabbitMQTimeline } from '@/components/figures/RabbitMQ
 
 // Components available in every MDX topic without importing them.
 const components: MDXComponents = {
-  StepDiagram, DiagramTabs, Callout, CostBars, DeepDive, Incident, Level, ProsCons, SystemMap,
+  StepDiagram, DiagramTabs, Callout, CostBars, DeepDive, Incident, Level, ProsCons, SystemMap, UsedBy,
   TomcatAnatomy, TomcatTimeline, NginxAnatomy, NginxTimeline,
   ApiGatewayAnatomy, ApiGatewayTimeline, RedisAnatomy, RedisTimeline, RabbitMQAnatomy, RabbitMQTimeline,
 };
