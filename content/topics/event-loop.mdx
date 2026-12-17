@@ -1,0 +1,922 @@
+export const tagline = 'One thread asks the kernel "which of my thousands of connections can I use right now?", handles only those, and asks again. That loop is how Redis, Nginx, Node.js and Netty serve so many clients with so few threads.';
+
+## TL;DR <Level of="beginner" />
+
+- A server spends almost all of its time **waiting** for the network. An event loop lets **one thread wait on thousands of sockets at once** instead of parking one thread on each.
+- The kernel does the waiting. You register sockets once (`epoll_ctl`), then sleep in **one** call (`epoll_wait`) that returns only the sockets that are ready. On macOS and BSD the same idea is `kqueue`.
+- **Readiness is not data.** `epoll_wait` only says "this socket has bytes". Your `read()` is what copies them from the kernel into your buffer. (Completion APIs like io_uring and Windows IOCP do the copy for you and tell you afterwards.)
+- The one rule: **never block inside a handler.** While one handler runs, every other connection on that loop waits. We measured 1 ms of blocking work per request pushing a 50-client loop's p99 latency from 0.6 ms to 107 ms.
+- To use more cores, run **one loop per core** (Nginx workers, Netty event loop groups, Node cluster), not more threads inside one loop.
+
+## Why it exists <Level of="beginner" />
+
+### The problem: servers mostly wait
+
+A typical request spends microseconds on the CPU and milliseconds waiting: for the client to send the rest of the request, for the database, for the client to read the response. The classic design gives every connection its own thread (or process) that **blocks** in `read()` until data comes:
+
+```c
+for (;;) {
+  int c = accept(listen_fd, ...);         // wait for a new client
+  start_thread(serve, c);                 // that thread blocks in read(c) most of its life
+}
+```
+
+That is simple and it is still the right choice for many programs. But each thread costs a stack (8 MB reserved, tens of KB actually touched), a kernel stack (16 KB), a scheduler entry, and a context switch every time it wakes. With 10,000 mostly idle keep-alive connections, you pay for 10,000 sleeping threads to do almost nothing.
+
+### C10K and the answer
+
+In 1999 Dan Kegel's page **"The C10K problem"** asked how one server could handle 10,000 clients at once. The answer the industry converged on was: use **non-blocking sockets** and ask the kernel **which ones are ready**, from **one thread** that loops forever. That loop is the event loop, and the "which ones are ready" call is **I/O multiplexing**.
+
+| Year | What happened |
+|---|---|
+| 1983 | `select()` ships in 4.2BSD. Watches up to 1,024 descriptors, scans all of them every call. |
+| 1986 | `poll()` in System V: no 1,024 limit, but still copies and scans the whole list every call. |
+| 1999 | Dan Kegel writes "The C10K problem". |
+| 2000 | `kqueue` in FreeBSD 4.1 (later in macOS): register once, get back only what is ready. |
+| 2002 | `epoll` merged into Linux 2.5.44, stable in Linux 2.6 (2003). Java 1.4 adds NIO and `Selector`. |
+| 2004 | Nginx 0.1 is released, built around one event loop per worker process. |
+| 2009 | Redis (one event loop, `ae`) and Node.js (JavaScript on an event loop) appear. |
+| 2011 | libuv is split out of Node.js as a cross-platform event loop library. |
+| 2014 | Python 3.4 adds `asyncio`. |
+| 2016 | Linux 4.5 adds `EPOLLEXCLUSIVE` against the thundering herd; Nginx 1.11.3 uses it. |
+| 2019 | Linux 5.1 adds `io_uring`, a completion-based interface (see [Async I/O and io_uring](../async-io/)). |
+| 2023 | JDK 21 ships virtual threads: blocking-style code that runs on an event loop inside the JDK. |
+| 2025 | Netty 4.2 makes its io_uring transport a first-class module. |
+
+## Mental model <Level of="beginner" />
+
+### A waiter, not a cook per table
+
+A restaurant with one cook per table would need 200 cooks for 200 tables, and most of them would stand around while guests read the menu. Instead, **one waiter** walks the room. Guests raise a hand when they are ready, the waiter takes only those orders, hands them to the kitchen, and keeps walking. The waiter never stands at one table waiting for a guest to decide.
+
+- The **guests** are connections.
+- **Raising a hand** is the kernel marking a socket ready.
+- **Looking around the room** is `epoll_wait`.
+- **Taking the order** is your handler: `read()`, do a little work, `write()`.
+- A waiter who stops to **cook a meal** is a handler that blocks: the whole room waits.
+
+### Everything is a file, and a file is a number
+
+On Linux and Unix, a socket is a file. When you `accept()` a connection, the kernel creates a socket object and gives your process a **file descriptor**: a small `int` (3, 4, 5, ...) that is an index into your process's table of open files. Every system call in this topic takes these numbers. epoll itself is also a file: `epoll_create1()` returns a descriptor too.
+
+### The loop in five lines
+
+```c
+int ep = epoll_create1(0);                           // 1. an interest list, inside the kernel
+epoll_ctl(ep, EPOLL_CTL_ADD, listen_fd, &ev);        // 2. "tell me when this is readable"
+for (;;) {                                           // 3. the event loop
+  int n = epoll_wait(ep, events, 128, -1);           // 4. sleep until something is ready
+  for (int i = 0; i < n; i++) handle(events[i]);     // 5. handle only the ready ones, never block
+}
+```
+
+<Callout title="Readiness vs completion: a common mix-up">
+It is easy to picture `epoll_wait` as "the kernel copies the data into my program and tells me". It does not. When a packet arrives, the kernel copies it from the network card into the **socket's receive buffer** in kernel memory, then marks the socket ready. `epoll_wait` hands you only the descriptor number. Your `read()` then copies the bytes from the kernel buffer into your buffer. That model is **readiness** (epoll, kqueue, select, poll). In the **completion** model (Windows IOCP, io_uring), you hand the kernel your buffer up front, and it tells you when the bytes are already in it.
+</Callout>
+
+### Words used in this topic
+
+| Term | Meaning |
+|---|---|
+| File descriptor (fd) | A small integer naming an open file, socket, pipe or epoll instance in one process. |
+| Blocking call | A call that puts the thread to sleep until it can finish (`read()` on an empty socket). |
+| Non-blocking socket | A socket set with `O_NONBLOCK`: `read()` returns `EAGAIN` instead of sleeping. |
+| I/O multiplexing | Waiting on many descriptors in one call: `select`, `poll`, `epoll`, `kqueue`. |
+| Readiness | "You can read or write now without blocking." What epoll reports. |
+| Completion | "Your read or write is done." What io_uring and IOCP report. |
+| Event loop | The `for (;;)` around the wait call that dispatches ready events to handlers. |
+| Reactor | The design pattern of an event loop on readiness. Its completion twin is the proactor. |
+| Level-triggered | epoll keeps reporting a socket while it is still readable. The default. |
+| Edge-triggered | epoll reports a socket once when it becomes readable; you must drain it. |
+
+<UsedBy items={[
+  { name: 'Redis', topic: 'redis', how: 'One main thread runs the ae loop on epoll for every client; commands never run in parallel.' },
+  { name: 'Nginx', topic: 'nginx', how: 'One event loop per worker process, edge-triggered epoll, tens of thousands of connections each.' },
+  { name: 'API gateways', topic: 'api-gateway', how: 'Envoy, Kong (on Nginx) and Spring Cloud Gateway (on Netty) are event loops in front of your services.' },
+  { name: 'Tomcat', topic: 'tomcat', how: 'The NIO connector\'s Poller thread runs a Selector loop, then hands each ready socket to a worker thread.' },
+  { name: 'RabbitMQ', topic: 'rabbitmq', how: 'The Erlang VM\'s I/O polling uses epoll underneath its lightweight processes.' },
+  { name: 'Node.js, Netty, asyncio, Go', how: 'Covered in "Who uses it and how" below.' },
+]} />
+
+## How it works, step by step <Level of="intermediate" />
+
+Three views of the same loop: how it is **set up**, what happens when **one request arrives** (from the wire to your handler and back), and what one **turn of a real loop** looks like in Redis. Use the depth tabs to go from the big picture to the API call, the kernel and the hardware.
+
+<DiagramTabs tabs={[
+  {
+    label: '1. Setting up the loop',
+    content: (
+      <StepDiagram
+        title="A server starts its event loop"
+        levelLabels={{ protocol: 'API' }}
+        actors={['Your program', 'Kernel', 'epoll instance', 'Listening socket']}
+        steps={[
+          {
+            from: 'Your program', to: 'Kernel', label: 'socket() + bind() + listen()',
+            note: 'returns fd 3',
+            levels: {
+              overview: <p>The server opens a listening socket on its port. Like every socket, it is a file, so the program gets a file descriptor back: a small number such as 3.</p>,
+              protocol: <p><code>socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0)</code> creates it already non-blocking. <code>listen(fd, 4096)</code> sets the accept queue length (capped by <code>net.core.somaxconn</code>, 4096 by default since Linux 5.4).</p>,
+              os: <p>The kernel allocates a <code>struct socket</code> and a <code>struct file</code>, and stores the file pointer in the lowest free slot of the process's fd table. That slot number is the fd.</p>,
+            },
+          },
+          {
+            from: 'Your program', to: 'Kernel', label: 'epoll_create1(EPOLL_CLOEXEC)',
+            note: 'returns fd 4',
+            levels: {
+              overview: <p>The program asks the kernel for an epoll instance: an object inside the kernel that will remember which descriptors to watch. It is a file too, so it also gets a number.</p>,
+              protocol: <p>The old <code>epoll_create(size)</code> ignores its size argument since Linux 2.6.8. Use <code>epoll_create1(EPOLL_CLOEXEC)</code> so the descriptor is not leaked into child processes.</p>,
+              os: <p>The kernel allocates a <code>struct eventpoll</code> with three parts: a <strong>red-black tree</strong> of watched descriptors, a <strong>ready list</strong> (a linked list), and a <strong>wait queue</strong> for threads sleeping in <code>epoll_wait</code>. It shows up in <code>/proc/PID/fd</code> as <code>anon_inode:[eventpoll]</code>.</p>,
+            },
+          },
+          {
+            from: 'Your program', to: 'epoll instance', label: 'epoll_ctl(4, ADD, 3, EPOLLIN)',
+            levels: {
+              overview: <p>"Tell me when fd 3 is readable." For a listening socket, readable means a new connection is waiting to be accepted.</p>,
+              protocol: <p>The <code>struct epoll_event</code> carries the events you want (<code>EPOLLIN</code>, <code>EPOLLOUT</code>, <code>EPOLLET</code>, ...) and 64 bits of <code>data</code> that epoll hands back untouched. Most loops store a pointer to their connection object there.</p>,
+              os: <p>The kernel inserts an <code>epitem</code> into the red-black tree (O(log n)), then calls the socket's <code>poll</code> function once. That call hooks <code>ep_poll_callback</code> into the socket's own wait queue, so the socket will notify epoll from now on. If the socket is already ready, the item goes straight onto the ready list.</p>,
+            },
+          },
+          {
+            from: 'Your program', to: 'epoll instance', label: 'epoll_wait(4, events, 128, -1)',
+            note: 'sleeps',
+            levels: {
+              overview: <p>The loop starts. The thread goes to sleep inside the kernel until at least one watched descriptor is ready. It uses no CPU while it waits.</p>,
+              protocol: <p>The last argument is the timeout in milliseconds: <code>-1</code> waits forever, <code>0</code> returns at once. Real loops pass the time until their next timer is due, so one call waits for both I/O and timers.</p>,
+              os: <p>The ready list is empty, so the thread adds itself to the epoll wait queue, sets its state to <code>TASK_INTERRUPTIBLE</code> and calls <code>schedule()</code>. The CPU runs something else or goes idle.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '2. One request, wire to handler',
+    content: (
+      <StepDiagram
+        title="A client sends 64 bytes on an open connection"
+        levelLabels={{ protocol: 'API' }}
+        actors={['Network card', 'Kernel TCP', 'epoll instance', 'Event loop thread']}
+        steps={[
+          {
+            from: 'Network card', to: 'Kernel TCP', label: 'packet arrives, DMA + interrupt',
+            levels: {
+              overview: <p>The network card receives the packet and puts it into memory without the CPU's help, then tells the CPU "I have something".</p>,
+              os: <p>The interrupt handler only schedules work. The real processing runs as a <strong>softirq</strong> (NAPI polling), which pulls a batch of packets from the card's ring and runs them up the IP and TCP stack.</p>,
+              hardware: <p>The card writes the frame into a ring buffer in RAM by DMA, then raises an MSI-X interrupt on one CPU. With many packets per second, NAPI switches to polling the ring so the CPU is not interrupted for every packet.</p>,
+            },
+          },
+          {
+            from: 'Kernel TCP', to: 'epoll instance', label: 'data queued, socket wakes its waiters',
+            levels: {
+              overview: <p>TCP puts the 64 bytes into the connection's receive buffer and tells everyone watching this socket that it is readable.</p>,
+              os: <p><code>tcp_v4_rcv</code> queues the data on the socket's receive queue, then <code>sk_data_ready</code> wakes the socket's wait queue. One of the entries there is epoll's <code>ep_poll_callback</code>, which adds the socket's <code>epitem</code> to the ready list (if it is not there already) and wakes one thread sleeping in <code>epoll_wait</code>. No scan of the other 9,999 sockets happens. That is the whole trick.</p>,
+            },
+          },
+          {
+            from: 'epoll instance', to: 'Event loop thread', label: 'epoll_wait returns 1 event',
+            note: 'fd 7, EPOLLIN',
+            levels: {
+              overview: <p>The loop thread wakes up with a short list: "fd 7 is readable". It has not received any data yet, only the news that data is there.</p>,
+              protocol: <p>Each returned <code>epoll_event</code> holds the event bits and the <code>data</code> you stored with <code>epoll_ctl</code>, typically a pointer to your connection object, so there is no lookup by fd.</p>,
+              os: <p><code>ep_send_events</code> walks the ready list, re-checks each socket, and copies up to <code>maxevents</code> entries to user space. In level-triggered mode an entry that is still readable is put back on the list, so the next call reports it again.</p>,
+            },
+          },
+          {
+            from: 'Event loop thread', to: 'Kernel TCP', label: 'read(7, buf, 16384) = 64',
+            levels: {
+              overview: <p>Now the loop reads the bytes. This is the moment the data is copied out of the kernel into the program.</p>,
+              protocol: <p>On a non-blocking socket, <code>read()</code> returns what is there. If nothing is left it returns <code>-1</code> with <code>errno = EAGAIN</code> instead of sleeping. A return of <code>0</code> means the client closed the connection.</p>,
+              hardware: <p>The copy of 64 bytes is a few nanoseconds; the system call around it (entering and leaving the kernel, with Spectre mitigations) costs roughly 100 to 300 ns on current x86 servers.</p>,
+            },
+          },
+          {
+            from: 'Event loop thread', to: 'Kernel TCP', label: 'handler runs, write(7, reply)',
+            note: 'then back to epoll_wait',
+            levels: {
+              overview: <p>The handler does its work and writes the reply, then the loop goes back to <code>epoll_wait</code> for the next ready socket. The whole round trip took our C loop about 6 µs of CPU per request.</p>,
+              protocol: <p>If <code>write()</code> could not send everything (the socket send buffer is full because the client reads slowly), keep the rest in a per-connection buffer and register for <code>EPOLLOUT</code>. Never wait for it in a loop.</p>,
+              os: <p><code>write()</code> copies the bytes into the socket send buffer and TCP sends them right away if the window allows. The handler never touched the other connections: they kept arriving and queueing in the kernel meanwhile.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '3. One turn of the Redis loop',
+    content: (
+      <StepDiagram
+        title="aeMain: one iteration of the Redis event loop"
+        levelLabels={{ protocol: 'API' }}
+        actors={['ae loop', 'Kernel', 'Client handlers', 'Timers']}
+        steps={[
+          {
+            from: 'ae loop', to: 'Client handlers', label: 'beforeSleep(): flush replies',
+            levels: {
+              overview: <p>Before sleeping, Redis writes out every pending reply directly. Most replies leave here without ever registering for writability.</p>,
+              protocol: <p><code>handleClientsWithPendingWrites</code> calls <code>write()</code> for each client with output. Only if the socket buffer is full does it install a write handler (<code>EPOLLOUT</code>) for that client.</p>,
+            },
+          },
+          {
+            from: 'ae loop', to: 'Kernel', label: 'aeApiPoll → epoll_wait(epfd, ..., timeout)',
+            note: 'timeout = next timer',
+            levels: {
+              overview: <p>Redis sleeps until a client is ready or the next timer is due, whichever comes first.</p>,
+              protocol: <p><code>aeProcessEvents</code> finds the nearest time event (such as <code>serverCron</code>, which runs <code>hz</code> times per second, 10 by default) and uses the time left as the <code>epoll_wait</code> timeout.</p>,
+              os: <p>The backend is chosen at compile time: <code>ae_epoll.c</code> on Linux, <code>ae_kqueue.c</code> on macOS and BSD, <code>ae_evport.c</code> on Solaris, <code>ae_select.c</code> as the fallback. All are level-triggered.</p>,
+            },
+          },
+          {
+            from: 'Kernel', to: 'Client handlers', label: 'readQueryFromClient for each ready fd',
+            levels: {
+              overview: <p>For every ready client, Redis reads the commands, runs them and queues the replies. One command at a time, start to finish: that is why Redis needs no locks.</p>,
+              protocol: <p>The file event's <code>rfileProc</code> is <code>readQueryFromClient</code>. It reads up to 16 KB, parses RESP, and calls <code>processCommand</code> for each complete command.</p>,
+            },
+          },
+          {
+            from: 'ae loop', to: 'Timers', label: 'processTimeEvents: serverCron',
+            levels: {
+              overview: <p>After I/O, Redis runs timers that are due: expiring keys, closing idle clients, checking replicas, starting background saves.</p>,
+              os: <p>A timer is just a time and a function pointer. The loop checks them after each wait, which is why a slow command delays timers as much as it delays clients.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+]} />
+
+## Internals: kernel and hardware <Level of="expert" />
+
+### From a file descriptor to a socket
+
+Your fd is an index into the process's **fd table** (`struct fdtable`). Each slot points to a `struct file`, which for a socket points to a `struct socket` and its `struct sock` (the TCP state, receive queue, send queue and a **wait queue** of things to notify). An epoll instance is the same shape: an fd, a `struct file`, and behind it a `struct eventpoll`.
+
+```
+process fd table           kernel objects
+ fd 3 ──► struct file ──► struct socket ──► struct sock (listening)
+ fd 4 ──► struct file ──► struct eventpoll
+                            ├─ rbr:      red-black tree of epitem (one per watched fd)
+                            ├─ rdllist:  ready list (epitems with pending events)
+                            └─ wq:       threads sleeping in epoll_wait
+ fd 7 ──► struct file ──► struct socket ──► struct sock (client)
+                                              └─ sk_wq ──► ep_poll_callback(epitem for fd 7)
+```
+
+The fd number is per process (two processes can both have an fd 7 that point to different things), it is an `int`, and Linux always hands out the **lowest free number**, which is why a server that leaks descriptors sees the numbers climb.
+
+### The three calls
+
+| Call | What the kernel does | Cost |
+|---|---|---|
+| `epoll_create1(flags)` | Allocates `struct eventpoll` and an anonymous file for it, returns its fd. | Once per loop. |
+| `epoll_ctl(epfd, op, fd, &ev)` | `ADD`: inserts an `epitem` into the tree and hooks `ep_poll_callback` into the target's wait queue. `MOD`: changes the event mask and re-checks readiness. `DEL`: unhooks and removes. | O(log n) in the number of watched fds, one system call each. |
+| `epoll_wait(epfd, events, max, timeout)` | If the ready list is empty, sleeps on `wq`. On wakeup, moves up to `max` items from the ready list to your array, re-checking each one. | O(number of ready fds), not O(watched fds). |
+
+Related calls: `epoll_pwait` (also sets a signal mask atomically), `epoll_pwait2` (Linux 5.11, nanosecond timeout). Flags worth knowing on `epoll_ctl`: `EPOLLET` (edge-triggered), `EPOLLONESHOT` (report once, then disable until re-armed with `MOD`, useful when several threads share one epoll), `EPOLLEXCLUSIVE` (Linux 4.5, wake only one of the waiters, see the thundering herd deep dive), `EPOLLRDHUP` (peer closed its write side).
+
+### Why select and poll are O(n) and epoll is not
+
+`select` and `poll` are **stateless**: every call passes the complete list of descriptors, the kernel copies it in, calls each descriptor's `poll` function, puts the thread on each one's wait queue, sleeps, then on wakeup removes itself from every queue and copies the full list back. That is three passes over n descriptors per call, even if only one is ready, and your code then scans the result again to find the ready one.
+
+epoll splits the work: the expensive **registration** happens once in `epoll_ctl`, and the **callback** puts ready items on a list as packets arrive. `epoll_wait` only drains that list.
+
+We measured one wait call when exactly one descriptor out of N is ready ([`waitcost.c`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/event-loop), eventfds as stand-ins for sockets, Linux 6.18, one Xeon core at 2.1 GHz):
+
+<CostBars unit="ns per wait call (1 of N ready)" rows={[
+  { label: 'select, 1,000 fds', value: 6627, tone: 'bad', note: 'includes rebuilding the fd_set' },
+  { label: 'poll, 1,000 fds', value: 4303, tone: 'warn' },
+  { label: 'poll, 10,000 fds', value: 110968, tone: 'bad', note: '111 µs, worse than linear: cache misses' },
+  { label: 'epoll, 10 fds', value: 163, tone: 'good' },
+  { label: 'epoll, 10,000 fds', value: 162, tone: 'good', note: 'flat: only the ready list is touched' },
+]} />
+
+`select` cannot go past 1,024 at all: `fd_set` is a fixed bitmap of `FD_SETSIZE` bits, and any fd numbered 1,024 or higher corrupts memory if you pass it. That alone rules it out for servers.
+
+### Readiness and completion across operating systems
+
+| API | OS | Model | Registration | Notes |
+|---|---|---|---|---|
+| `select` | everywhere | readiness | every call | 1,024 fd limit. Still the portable fallback. |
+| `poll` | POSIX | readiness | every call | No limit, still O(n). |
+| `epoll` | Linux | readiness | once | Level- or edge-triggered. Works on sockets, pipes, eventfd, timerfd, signalfd; **not** on regular files (they are always "ready"). |
+| `kqueue` | FreeBSD, macOS, other BSDs | readiness | once, and can batch changes into the wait call | Also watches files, processes, signals and timers through one interface. |
+| event ports | Solaris, illumos | readiness | once, one-shot | |
+| IOCP | Windows | completion | per operation | You post a read with a buffer; a thread pool picks up completions. |
+| `io_uring` | Linux 5.1+ | completion | per operation, through shared rings | Can batch many operations with zero or one system call. Covered in [Async I/O and io_uring](../async-io/). |
+
+Libraries hide these differences: libuv, libevent, libev, Boost.Asio, Java NIO, Netty, Tokio (through mio) and Python's `selectors` module each pick the best backend for the platform.
+
+### What one request costs, by kernel event
+
+On the receive side, the CPU work for our 64-byte request is: one interrupt or NAPI poll shared with other packets, TCP processing in softirq, one `ep_poll_callback`, one wakeup of the loop thread if it was sleeping, one `epoll_wait` return, one `read()`, one `write()`. Under load the loop rarely sleeps: each `epoll_wait` returns several ready sockets, so the wakeup and the wait call are shared across many requests. That batching is why an event loop gets **faster per request as load grows**, while thread-per-connection gets slower (more context switches).
+
+### See it yourself
+
+Run Redis and watch its system calls while one client sends a command:
+
+```sh
+redis-server --port 6390 --save '' &
+strace -f -tt -e trace=epoll_create1,epoll_ctl,epoll_wait,accept4,read,write -p $(pidof redis-server)
+# in another terminal
+redis-cli -p 6390 SET hello world
+```
+
+What we captured (Redis 7.0.15, Linux 6.18; timestamps are when each call **started**):
+
+```
+20:45:34.764012 epoll_wait(5, [{events=EPOLLIN, data={u32=6, u64=6}}], 10128, 100) = 1     # slept ~100 ms, woke for fd 6 (listener)
+20:45:34.863648 accept4(6, {... sin_port=htons(34048) ...}, SOCK_CLOEXEC|SOCK_NONBLOCK) = 7  # new client gets fd 7
+20:45:34.864291 epoll_ctl(5, EPOLL_CTL_ADD, 7, {events=EPOLLIN, data={u32=7, u64=7}}) = 0   # watch it
+20:45:34.864518 accept4(6, ...) = -1 EAGAIN                                                  # no more waiting clients
+20:45:34.864874 epoll_wait(5, [{events=EPOLLIN, data={u32=7, u64=7}}], 10128, 100) = 1      # fd 7 is readable
+20:45:34.864931 read(7, "*3\r\n$3\r\nSET\r\n$5\r\nhello\r\n$5\r\nworl"..., 16384) = 35       # the command, in RESP
+20:45:34.865101 write(7, "+OK\r\n", 5) = 5                                                   # reply, straight from beforeSleep
+20:45:34.865178 epoll_wait(5, [{events=EPOLLIN, data={u32=7, u64=7}}], 10128, 100) = 1      # readable again...
+20:45:34.865683 read(7, "", 20474) = 0                                                       # ...because the client closed
+20:45:34.865735 epoll_ctl(5, EPOLL_CTL_DEL, 7, ...) = 0
+```
+
+Everything in this topic is in those ten lines: one epoll fd (5) for the whole server, the listening socket (6) in the interest list, `accept4` until `EAGAIN`, a new fd registered with `EPOLL_CTL_ADD`, readiness followed by a `read()`, and a close detected as a zero-byte read. Three details are Redis-specific: `maxevents` is 10,128 (`maxclients` 10,000 plus 128 spare), the 100 ms timeout is the next `serverCron` timer (`hz 10`), and Redis stores the fd itself in `data`, then finds the handler and client in its `events[]` array, indexed by fd. The full trace is in [`strace/redis.txt`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/event-loop/strace); between requests it also shows `serverCron` reading `/proc/self/stat` ten times a second.
+
+Two more things to try on any running server:
+
+```sh
+ls -l /proc/$(pidof redis-server)/fd | grep eventpoll   # the epoll instance is an fd
+cat /proc/$(pidof redis-server)/fdinfo/5                # one "tfd:" line per watched descriptor, with its event mask
+```
+
+With two clients connected, Redis's epoll fd 5 looked like this:
+
+```
+$ ls -l /proc/PID/fd
+5 -> anon_inode:[eventpoll]
+6 -> socket:[555856]          # listening socket
+7 -> socket:[511996]          # client
+8 -> socket:[511997]          # client
+$ cat /proc/PID/fdinfo/5
+tfd:        3 events:       19 data:                3  pos:0 ino:7cfef sdev:f     # an internal pipe
+tfd:        8 events:       19 data:                8  pos:0 ino:7cffd sdev:9
+tfd:        7 events:       19 data:                7  pos:0 ino:7cffc sdev:9
+tfd:        6 events:       19 data:                6  pos:0 ino:87b50 sdev:9
+```
+
+`events: 19` is hex for `EPOLLIN | EPOLLERR | EPOLLHUP` (the kernel always adds the last two). This is the quickest way to see what a stuck server is actually waiting for.
+
+## Build it yourself <Level of="intermediate" />
+
+You will rarely write a raw epoll loop for production, but writing one once is the fastest way to understand every library built on it. The full program is [`echo_epoll.c`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/event-loop) (about 150 lines of C), with a thread-per-connection version, a `select`/`poll` version and the load generator next to it.
+
+### Step 1: the smallest loop that works
+
+Your notes have the right skeleton: create the epoll instance, register the listening socket, then loop on `epoll_wait`. The two things a first version needs on top are **non-blocking sockets** and a **pointer per connection** in `data`:
+
+```c
+int lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+bind(lfd, ...); listen(lfd, 4096);
+
+int ep = epoll_create1(EPOLL_CLOEXEC);
+struct epoll_event ev = { .events = EPOLLIN, .data.ptr = NULL };   // NULL marks the listener
+epoll_ctl(ep, EPOLL_CTL_ADD, lfd, &ev);
+
+struct epoll_event events[128];
+for (;;) {
+  int n = epoll_wait(ep, events, 128, -1);
+  for (int i = 0; i < n; i++) {
+    struct conn *c = events[i].data.ptr;
+    if (c == NULL) {                                   // the listener: accept everyone waiting
+      int cfd;
+      while ((cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK)) >= 0) {
+        struct conn *nc = calloc(1, sizeof *nc);
+        nc->fd = cfd;
+        struct epoll_event cev = { .events = EPOLLIN, .data.ptr = nc };
+        epoll_ctl(ep, EPOLL_CTL_ADD, cfd, &cev);
+      }
+    } else {
+      on_readable(ep, c);                              // read, handle, write
+    }
+  }
+}
+```
+
+Why non-blocking? `epoll_wait` said the socket was readable a moment ago, but by the time you call `read()` or `accept()` the data may be gone (another process accepted the connection, or the kernel dropped a packet with a bad checksum). On a blocking socket that `read()` would freeze the whole loop. The man page for `select` warns about exactly this.
+
+### Step 2: make it correct
+
+Each of these is a real bug that the first version has:
+
+| Problem | Symptom | Fix |
+|---|---|---|
+| `read()` returns 0 | Loop spins at 100% CPU on a closed socket | 0 means the peer closed: `close(fd)` (which also removes it from epoll). |
+| `read()` returns -1 with `EAGAIN` | Treated as an error, connection dropped | Not an error: nothing left to read, go back to the loop. `EINTR`: just retry. |
+| `write()` sends only part | Reply truncated under load or with slow clients | Keep the rest in a per-connection buffer and register `EPOLLOUT`; send it when the socket is writable. |
+| `EPOLLOUT` left on after the buffer drained | 100% CPU: a socket is almost always writable | Remove `EPOLLOUT` (`EPOLL_CTL_MOD`) as soon as the buffer is empty. |
+| Calling `epoll_ctl(MOD)` on every write | One extra system call per request, for nothing | Track whether `EPOLLOUT` is armed and only call `epoll_ctl` when it changes. |
+| Reading while the client does not read your replies | Memory grows without bound | **Backpressure**: stop reading from a connection while it has unsent output. |
+| Per-connection buffers allocated up front | Our first version used 150 MB for 10,000 idle connections (16 KB each) | Share one read buffer per loop; allocate an output buffer only when a write is partial. |
+| No timeouts | Dead clients hold fds forever | Keep timers (a heap or timer wheel) and pass the nearest deadline as the `epoll_wait` timeout. |
+
+The partial-write path is the one people skip. Here it is from `echo_epoll.c`:
+
+```c
+ssize_t w = write(c->fd, rbuf, n);          // the common case: the reply goes out at once
+if (w < n) {                                // the socket buffer is full: keep the rest
+  c->out = malloc(BUF);
+  memcpy(c->out, rbuf + (w > 0 ? w : 0), n - (w > 0 ? w : 0));
+  c->out_len = n - (w > 0 ? w : 0);
+  struct epoll_event ev = { .events = EPOLLIN | EPOLLOUT, .data.ptr = c };
+  epoll_ctl(ep, EPOLL_CTL_MOD, c->fd, &ev);  // tell me when I can write again
+}
+```
+
+### Step 3: make it fast
+
+- **Batch.** Accept all queued connections per wakeup (loop until `EAGAIN`), and ask `epoll_wait` for many events at once (128 here, 512 in Nginx, 1,024 in libuv and Java).
+- **Write before you wait.** Like Redis's `beforeSleep`, write replies directly and only use `EPOLLOUT` when the kernel pushes back. Most requests then cost exactly one `read()` and one `write()`.
+- **Store a pointer in `data`.** It saves a hash lookup per event.
+- **One loop per core.** A loop is single-threaded by design, so use more loops, not more threads inside one. With `SO_REUSEPORT`, each process (or thread) gets its own listening socket and the kernel spreads new connections across them.
+- **Level-triggered is fine.** Edge-triggered saves `epoll_wait` returns in some patterns, but in our echo test it was slower, because draining to `EAGAIN` costs an extra `read()` per message (see the deep dive).
+
+### Step 4: measure it
+
+Same machine, same load: 50 clients each sending a 64-byte message and waiting for the echo, server pinned to **one core**, load generator on two other cores ([`bench.py`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/event-loop), median of three 8-second runs):
+
+<CostBars unit="requests/s on one core" rows={[
+  { label: 'epoll loop, level-triggered', value: 162209, tone: 'good', note: 'p99 0.59 ms' },
+  { label: 'epoll loop, edge-triggered', value: 144260, tone: 'good', note: 'p99 0.52 ms' },
+  { label: 'select loop', value: 102333, tone: 'warn', note: 'p99 1.0 ms' },
+  { label: 'poll loop', value: 100604, tone: 'warn', note: 'p99 1.0 ms' },
+  { label: 'thread per connection', value: 83739, tone: 'bad', note: 'p99 1.6 ms' },
+]} />
+
+And with 10,000 open connections (9,990 idle, 10 busy), which is where the models really separate:
+
+<CostBars unit="MB of memory for 10,000 connections" rows={[
+  { label: 'epoll loop: process RSS', value: 1.8, tone: 'good', note: '1 thread' },
+  { label: 'thread per connection: RSS', value: 227.6, tone: 'warn', note: 'about 9,500 threads' },
+  { label: 'thread per connection: kernel stacks', value: 148.9, tone: 'bad', note: 'not counted in RSS' },
+]} />
+
+With 10 busy clients and N idle ones, select and poll slow down with every idle connection; epoll does not notice them:
+
+<CostBars unit="requests/s, 10 busy clients" rows={[
+  { label: 'poll, 0 idle', value: 113242, tone: 'good' },
+  { label: 'poll, 1,000 idle', value: 35433, tone: 'warn' },
+  { label: 'poll, 10,000 idle', value: 3552, tone: 'bad', note: 'p99 4.4 ms' },
+  { label: 'select, 900 idle', value: 33150, tone: 'warn', note: 'cannot go past 1,024 fds' },
+  { label: 'epoll, 0 idle', value: 130916, tone: 'good' },
+  { label: 'epoll, 10,000 idle', value: 124240, tone: 'good', note: 'p99 0.18 ms' },
+]} />
+
+### Rules to keep
+
+1. **Never block in a handler.** No blocking sockets, no `sleep`, no synchronous DNS (`getaddrinfo` blocks), no disk reads you are not sure are cached, no big loops over data.
+2. **Move CPU-heavy or blocking work to a thread pool**, and post the result back to the loop (through an `eventfd` or a pipe that the loop watches). That is what libuv's thread pool, Nginx's `aio threads` and Redis's background threads do.
+3. **Always handle `EAGAIN`, 0-byte reads and partial writes.**
+4. **Bound everything:** output buffers per connection, number of connections, time per request.
+5. **Measure loop lag:** how late a timer fires is the best single health signal of an event loop.
+
+### When to use a library instead
+
+Almost always, unless you are writing the library. Pick by language: **libuv** (C, Node.js), **libevent** or **libev** (C, used by Memcached and older tools), **Boost.Asio** (C++), **Netty** or **Vert.x** (Java), **Tokio** (Rust, on top of mio), **asyncio** or **uvloop** (Python), and in Go the runtime's netpoller already does it for you. They give you timers, DNS, TLS, signals, cross-platform backends and years of bug fixes.
+
+## In Java <Level of="expert" />
+
+### The pieces, from the JDK up
+
+| Layer | What it is | Underneath on Linux |
+|---|---|---|
+| `java.nio.channels.Selector` (JDK 1.4, 2002) | The JDK's event loop API: `Selector.open()`, `channel.register(selector, OP_READ)`, `selector.select()` | `EPollSelectorImpl`: `epoll_create1`, `epoll_ctl`, `epoll_wait`. Level-triggered. On macOS `KQueueSelectorImpl`; on Windows a wepoll-based selector since JDK 17. |
+| `AsynchronousSocketChannel` (NIO.2, JDK 7) | Completion-style API with `CompletionHandler` callbacks | On Linux it is **emulated**: an epoll loop plus a thread pool runs your callbacks. Only on Windows is it real completion I/O (IOCP). |
+| Netty (`NioIoHandler`, `EpollIoHandler`, `KQueueIoHandler`, `IoUringIoHandler`) | The standard Java event loop framework: one `EventLoop` thread per core, each with its own selector, and a pipeline of handlers | `NioIoHandler` uses the JDK `Selector`. `EpollIoHandler` calls epoll through JNI, edge-triggered, and exposes Linux options such as `SO_REUSEPORT` and `TCP_FASTOPEN`. Netty 4.2 made io_uring a first-class transport. |
+| Virtual threads (JDK 21) | Write blocking code; the JDK turns it into an event loop for you | A blocking `read()` that would wait registers the socket with an internal **poller** (an epoll instance with `EPOLLONESHOT`) and parks the virtual thread; a poller thread unparks it when the socket is ready. |
+| Servers built on these | Tomcat's NIO connector (a `Poller` thread with a `Selector`, then worker threads), Jetty, Undertow (XNIO), Reactor Netty (Spring WebFlux, Spring Cloud Gateway), Vert.x, gRPC-Java (Netty) | |
+
+### What the JVM actually calls
+
+The NIO echo server from [`EchoServers.java`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/event-loop/java), under strace, is the same loop as the C one:
+
+```
+epoll_wait(4, [{events=EPOLLIN, data={u32=7, ...}}], 1024, -1) = 1         # selector.select(): fd 7 is the ServerSocketChannel
+accept(7, {... sin_port=htons(34192) ...}) = 8                             # server.accept()
+accept(7, ...) = -1 EAGAIN                                                 # our loop calls accept() until it returns null
+epoll_ctl(4, EPOLL_CTL_ADD, 8, {events=EPOLLIN, data={u32=8, u64=8}}) = 0  # channel.register(sel, OP_READ), applied at the next select()
+epoll_wait(4, [{events=EPOLLIN, data={u32=8, u64=8}}], 1024, -1) = 1
+read(8, "ping", 16384) = 4                                                 # channel.read(directBuffer)
+write(8, "ping", 4) = 4
+```
+
+The **virtual-thread** server is written as blocking code (`in.read(b)` in a loop), yet the trace shows the JDK running an event loop behind it:
+
+```
+read(6, ..., 16384) = -1 EAGAIN                                                  # the socket is non-blocking under the hood
+epoll_create1(EPOLL_CLOEXEC) = 8                                                 # first time: the JDK creates its read poller
+epoll_ctl(8, EPOLL_CTL_ADD, 6, {events=EPOLLIN|EPOLLONESHOT, ...}) = 0           # register, then park the virtual thread
+read(6, "ping", 16384) = 4                                                       # poller saw it ready, the virtual thread resumed
+write(6, "ping", 4) = 4
+read(6, ..., 16384) = -1 EAGAIN
+epoll_ctl(8, EPOLL_CTL_MOD, 6, {events=EPOLLIN|EPOLLONESHOT, ...}) = 0           # re-arm the one-shot registration, park again
+```
+
+### Measured: the same echo test in Java
+
+OpenJDK 21.0.13, server on one core, the C load generator from above (8-second run after a 5-second warm-up). Full output in `java-results.txt`.
+
+<CostBars unit="requests/s on one core (50 clients)" rows={[
+  { label: 'C epoll loop (for reference)', value: 162209, tone: 'good' },
+  { label: 'Java NIO Selector, 1 thread', value: 128088, tone: 'good', note: 'p99 0.73 ms' },
+  { label: 'Java platform thread per connection', value: 77314, tone: 'warn', note: 'p99 1.7 ms' },
+  { label: 'Java virtual thread per connection', value: 69466, tone: 'warn', note: 'p99 2.2 ms' },
+]} />
+
+<CostBars unit="MB for 10,000 open connections (-Xmx512m)" rows={[
+  { label: 'NIO Selector: RSS', value: 69.9, tone: 'good', note: '13 JVM threads' },
+  { label: 'Virtual threads: RSS', value: 271.9, tone: 'warn', note: '18 OS threads; a 16 KB byte[] per connection on the heap' },
+  { label: 'Platform threads: RSS', value: 770.1, tone: 'bad', note: '10,013 threads, plus 156 MB of kernel stacks' },
+]} />
+
+What the numbers say: a single NIO selector thread reaches about 80% of the C loop on one core. Virtual threads cost far less memory than platform threads and are much simpler to write than a selector loop, but in this one-core, tiny-message test they paid for the extra `EAGAIN` read, the `epoll_ctl` re-arm and the park and unpark on every message. On more cores and with real work per request (database calls, JSON), that overhead matters much less, which is why virtual threads are the default recommendation for new blocking-style services.
+
+### Heap vs direct buffers
+
+The kernel can only copy into memory that will not move. A **direct** `ByteBuffer` (`allocateDirect`) lives outside the Java heap, so `read()` copies straight into it. A **heap** buffer can be moved by the GC, so the JDK reads into a temporary direct buffer first and then copies into your heap buffer: one extra copy per call. Those temporary buffers are cached per thread, and with many threads and large reads they become a well-known native memory leak; cap them with `-Djdk.nio.maxCachedBufferSize`. Netty avoids both problems with its own pooled direct buffers.
+
+### JDK version history
+
+| JDK | What changed |
+|---|---|
+| 1.4 (2002) | NIO: `Selector`, `SocketChannel`, `ByteBuffer`. On Linux backed by `poll`. |
+| 6 (2006) | epoll becomes the default `Selector` on Linux. |
+| 7 (2011) | NIO.2: `AsynchronousSocketChannel` and friends. |
+| 9 (2017) | `StandardSocketOptions.SO_REUSEPORT`. |
+| 11 to 13 (2018 to 2019) | The selector implementations are reworked (JDK 11: `register()` no longer blocks while another thread is in `select()`); `Socket` and `ServerSocket` move onto NIO internals (JEP 353 in JDK 13), preparing for virtual threads. |
+| 17 (2021) | New Windows selector based on wepoll (epoll emulated over the Windows AFD driver). |
+| 21 (2023) | Virtual threads (JEP 444): blocking socket I/O parks on the JDK's internal pollers. |
+| 24 (2025) | JEP 491: `synchronized` no longer pins a virtual thread to its carrier. |
+
+### Flags and properties worth knowing
+
+| Setting | What it does |
+|---|---|
+| `-Djdk.nio.maxCachedBufferSize=262144` | Caps the per-thread temporary direct buffers used for heap-buffer I/O. |
+| `-XX:MaxDirectMemorySize` | Limit for direct buffers (defaults to the max heap size). |
+| `-Djava.nio.channels.spi.SelectorProvider=...` | Replace the selector implementation (rarely needed). |
+| `-Djdk.virtualThreadScheduler.parallelism` | Number of carrier threads for virtual threads (defaults to the number of cores). |
+| `-Dio.netty.selectorAutoRebuildThreshold` | Netty rebuilds a selector that returns early this many times in a row (default 512), the workaround for the epoll spin bug below. |
+| `-Djdk.tracePinnedThreads=full` (JDK 21 to 23) | Prints a stack trace when a virtual thread blocks while pinned. Removed in JDK 24, use JFR's `jdk.VirtualThreadPinned` event. |
+
+### Java gotchas
+
+- **Remove each key from `selectedKeys()`.** The JDK never clears that set for you; forget `it.remove()` and you handle the same event forever.
+- **Blocking a Netty event loop thread** blocks every channel on it. Put blocking calls on a separate executor (`pipeline.addLast(executorGroup, handler)`) or a virtual thread.
+- **`register()` from another thread** blocked while the selector was inside `select()` until JDK 11. It no longer blocks, but the new interest only takes effect when the loop next calls `select()`, so call `selector.wakeup()` or, like Netty, queue the work to the loop thread.
+- **Level-triggered only.** The JDK selector has no `EPOLLET`, `EPOLLEXCLUSIVE` or `EPOLLONESHOT`, and allocates a `SelectionKey` set it iterates every time. Netty's native epoll transport exists to get the Linux-only options and less garbage.
+- **Pinned virtual threads** (JDK 21 to 23): blocking inside `synchronized` holds the carrier thread, so a few of them can stall the whole scheduler. Use `ReentrantLock` or move to JDK 24 or later.
+
+## Advanced deep dives <Level of="expert" />
+
+<DeepDive title="Level-triggered or edge-triggered?" question="Nginx and Go use edge-triggered epoll, Redis and libuv use level-triggered. Is edge-triggered faster, and what breaks if you get it wrong?">
+
+**Level-triggered** (the default) means: "report this fd every time I call `epoll_wait`, as long as it is still readable". **Edge-triggered** (`EPOLLET`) means: "report it once when it changes from not readable to readable; after that, say nothing until new data arrives". Inside the kernel the difference is one line: after reporting a level-triggered item, `ep_send_events` puts it back on the ready list; an edge-triggered item is not put back.
+
+<DiagramTabs tabs={[
+  {
+    label: 'Level-triggered: read a bit, come back later',
+    content: (
+      <StepDiagram
+        title="Level-triggered: 20 KB arrives, the loop reads 16 KB per turn"
+        levelLabels={{ protocol: 'API' }}
+        actors={['Kernel', 'epoll', 'Loop']}
+        steps={[
+          { from: 'Kernel', to: 'epoll', label: '20 KB queued: fd 7 on ready list', levels: { overview: <p>Data arrives; the callback puts fd 7 on the ready list.</p> } },
+          { from: 'epoll', to: 'Loop', label: 'epoll_wait → fd 7', levels: { overview: <p>The loop reads 16 KB, handles it, and moves on to other sockets.</p>, os: <p>Because 4 KB are still queued, the kernel re-checks the socket and leaves fd 7 on the ready list.</p> } },
+          { from: 'epoll', to: 'Loop', label: 'epoll_wait → fd 7 again', levels: { overview: <p>Next turn, fd 7 is reported again and the loop reads the last 4 KB. Fair: one busy client cannot starve the others.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: 'Edge-triggered: drain or hang',
+    content: (
+      <StepDiagram
+        title="Edge-triggered: the same 20 KB"
+        levelLabels={{ protocol: 'API' }}
+        actors={['Kernel', 'epoll', 'Loop']}
+        steps={[
+          { from: 'Kernel', to: 'epoll', label: '20 KB queued: one edge', levels: { overview: <p>One event for the change from empty to non-empty.</p> } },
+          { from: 'epoll', to: 'Loop', label: 'epoll_wait → fd 7, once', levels: { overview: <p>The loop must now read until <code>read()</code> returns <code>EAGAIN</code>: 16 KB, then 4 KB, then <code>EAGAIN</code>. Three reads.</p> } },
+          { from: 'Loop', to: 'Loop', label: 'bug: stop after the first 16 KB', levels: { overview: <p>If the loop reads only once, 4 KB stay in the kernel and no new event will come, because the socket never went from empty to non-empty again. The request hangs until the client sends something else, which in a request-reply protocol is never.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+Measured on our echo server (one core, 50 clients, 64-byte messages):
+
+<CostBars unit="requests/s" rows={[
+  { label: 'level-triggered', value: 162209, tone: 'good', note: '1 read() per message' },
+  { label: 'edge-triggered', value: 144260, tone: 'warn', note: '2 read() per message: the second returns EAGAIN' },
+]} />
+
+Edge-triggered was **about 11% slower** here, because every message costs one extra `read()` that returns `EAGAIN`. Its real advantages are elsewhere: you register a socket **once** with both `EPOLLIN` and `EPOLLOUT` and never call `epoll_ctl(MOD)` again (Go and Nginx do exactly this), and when several threads wait on one epoll instance, a level-triggered fd would wake all of them. **In production:** use level-triggered unless you have measured a reason not to; if you use edge-triggered, always drain to `EAGAIN`, and to stay fair, cap how much you handle per socket per turn and remember it for later. **In Java:** the JDK `Selector` is level-triggered only; Netty's native epoll transport is edge-triggered and handles the draining for you.
+</DeepDive>
+
+<DeepDive title="One slow handler stalls everyone" question="Our loop serves 160,000 requests per second. What happens to latency if each request does just 1 ms of blocking work?">
+
+A loop runs one handler at a time. If a handler takes 1 ms, nothing else on that loop moves for 1 ms: no other reads, no writes, no timers. The kernel keeps queueing packets, but nobody picks them up. We ran `echo_epoll -s 1`, which sleeps 1 ms in every handler (standing in for a blocking database call, a big JSON parse, or a regex):
+
+<CostBars unit="ms, p99 latency" rows={[
+  { label: 'no blocking work, 50 clients', value: 0.59, tone: 'good', note: '162,000 req/s' },
+  { label: '1 ms per request, 1 client', value: 1.34, tone: 'good', note: '863 req/s' },
+  { label: '1 ms per request, 10 clients', value: 20.3, tone: 'warn', note: '905 req/s' },
+  { label: '1 ms per request, 50 clients', value: 107.2, tone: 'bad', note: '903 req/s, p50 55 ms' },
+]} />
+
+Throughput collapses to **1,000 per second minus overhead**, whatever the number of clients, and latency grows with the queue: with 50 clients, each request waits for the other 49 to finish, about 50 ms on average and twice that at the tail. A thread-per-connection server with the same 1 ms of work would barely notice, because the 50 threads would sleep in parallel.
+
+<DiagramTabs tabs={[
+  {
+    label: 'Blocking on the loop',
+    content: (
+      <StepDiagram
+        title="A blocking call inside the handler"
+        actors={['Client A', 'Loop thread', 'Database', 'Client B']}
+        steps={[
+          { from: 'Client A', to: 'Loop thread', label: 'request', levels: { overview: <p>The loop starts A's handler.</p> } },
+          { from: 'Loop thread', to: 'Database', label: 'blocking query: 1 ms', levels: { overview: <p>The loop thread sleeps inside the driver.</p> } },
+          { from: 'Client B', to: 'Loop thread', label: 'request waits in the kernel', note: 'stalled', levels: { overview: <p>B's request is ready, but no one calls <code>epoll_wait</code> until A's handler returns.</p> } },
+          { from: 'Loop thread', to: 'Client A', label: 'reply, then finally B', levels: { overview: <p>B paid A's 1 ms. With 50 clients the cost adds up to 50 ms.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: 'Offloading to a worker pool',
+    content: (
+      <StepDiagram
+        title="The loop hands blocking work to a pool"
+        actors={['Client A', 'Loop thread', 'Worker pool', 'Client B']}
+        steps={[
+          { from: 'Client A', to: 'Loop thread', label: 'request', levels: { overview: <p>The loop starts A's handler.</p> } },
+          { from: 'Loop thread', to: 'Worker pool', label: 'submit task, return at once', levels: { overview: <p>The handler queues the blocking part and returns to the loop immediately.</p> } },
+          { from: 'Client B', to: 'Loop thread', label: 'handled right away', levels: { overview: <p>The loop is free, so B is served while A's work runs elsewhere.</p> } },
+          { from: 'Worker pool', to: 'Loop thread', label: 'result posted via eventfd', levels: { overview: <p>The worker writes to an <code>eventfd</code> the loop watches; the loop wakes up and writes A's reply.</p>, os: <p>This is how libuv completes thread-pool work (<code>uv_async_send</code>), how Netty runs tasks submitted from other threads, and how JDK virtual threads resume: a cross-thread wakeup is just one more fd in the loop's epoll set.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+**In production:** measure loop lag, set time limits on anything that runs on the loop (Redis starts answering other clients with `BUSY` once a script runs past `busy-reply-threshold`, 5 seconds by default), and keep a list of calls that are banned on loop threads. **In Java:** never call JDBC, `Thread.sleep` or a blocking HTTP client from a Netty or WebFlux handler; Reactor's `BlockHound` can detect it in tests, and Vert.x logs "Thread blocked" warnings.
+</DeepDive>
+
+<DeepDive title="The thundering herd, and why one worker gets all the connections" question="Four worker processes wait for new connections on the same port. How many of them wake up for each connection, and which one gets it?">
+
+When several processes (or threads) each have the same listening socket in their epoll set, a new connection marks it readable in **all** of their epoll instances. Each wakes, calls `accept()`, and only one wins; the rest get `EAGAIN` and go back to sleep. That wasted wakeup storm is the **thundering herd**. We measured it with [`herd.c`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/event-loop): 4 workers, 2,000 connections arriving 1 ms apart.
+
+| Setup | Wakeups per connection | Wasted `accept()` calls | Connections per worker |
+|---|---|---|---|
+| Shared socket, plain `EPOLLIN` | 3.98 | 5,959 | 372 / 132 / 429 / 1,067 |
+| Shared socket, `EPOLLEXCLUSIVE` | 1.00 | 1 | **1,994 / 6 / 0 / 0** |
+| `SO_REUSEPORT`, one socket per worker | 1.00 | 0 | 501 / 512 / 492 / 495 |
+
+`EPOLLEXCLUSIVE` (Linux 4.5) fixes the herd, but it exposes the next problem, the one Cloudflare described in 2017: the kernel wakes the **last** waiter that went to sleep. An idle worker goes back to `epoll_wait` immediately, so it is always the most recent sleeper and keeps winning. In our run one worker took 99.7% of the connections. With real traffic that one worker's loop saturates while three cores idle.
+
+`SO_REUSEPORT` gives every worker its **own** listening socket and accept queue; the kernel hashes each new connection (by its address and port) to one of them. The load is even, but now a slow worker has a queue that nobody else can steal from, so tail latency can get worse. Cloudflare measured a max latency of 145 ms with separate queues against 73 ms with one shared queue.
+
+**In production:** Nginx uses `EPOLLEXCLUSIVE` automatically since 1.11.3 and turned `accept_mutex` off by default; add `reuseport` to `listen` for even balance on busy servers with short requests. Envoy, HAProxy and Netty (with the native epoll transport) offer the same choice. **In Java:** set `StandardSocketOptions.SO_REUSEPORT` (JDK 9+) or Netty's `EpollChannelOption.SO_REUSEPORT` and bind one channel per event loop.
+</DeepDive>
+
+<DeepDive title="Using every core: one loop per core" question="One loop saturates one core. How do event-loop servers use a 64-core machine?">
+
+A single loop is single-threaded on purpose, so the way to scale is **more loops that share nothing**. Three common shapes:
+
+1. **Process per core** (Nginx, our `echo_epoll -w N`): each worker process has its own loop, connections never move between them. A crash takes one worker down, not the server.
+2. **Thread per core with its own loop** (Netty, Envoy, Seastar): connections are assigned to a loop when accepted and stay there, so per-connection state needs no locks.
+3. **Runtime-managed** (Go, Java virtual threads, Tokio's multi-threaded runtime): a few OS threads share the ready work, and the runtime moves tasks between them (work stealing).
+
+We ran `echo_epoll` with one loop on one core, then two loops (`SO_REUSEPORT`) on two cores, 100 clients:
+
+<CostBars unit="requests/s" rows={[
+  { label: '1 loop, 1 core', value: 164164, tone: 'warn' },
+  { label: '2 loops, 2 cores', value: 398850, tone: 'good', note: '2.4×' },
+]} />
+
+More than double, partly because on loopback the server's cores also run the kernel's receive path for the client side, so treat this as a best case. The lesson holds on real networks: loops scale almost linearly until something shared (a lock, a database, the network card) becomes the limit. Redis, which runs every command on one thread, scales the same way at the cluster level instead: many single-threaded shards.
+</DeepDive>
+
+## Who uses it and how <Level of="intermediate" />
+
+Six technologies, the same five questions each. Every trace below was captured on our test machine with `strace` (full files in [`strace/`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/event-loop/strace)).
+
+### Redis
+
+- **Where:** `src/ae.c` (the loop), `src/ae_epoll.c`, `ae_kqueue.c`, `ae_evport.c`, `ae_select.c` (backends picked at compile time), `src/networking.c` (client handlers).
+- **Calls:** `epoll_wait` with the next timer as timeout, `accept4`, `epoll_ctl` ADD/MOD/DEL, `read`/`write`. Level-triggered.
+- **Threads:** one main thread runs the loop **and every command**. Background threads close files, fsync the AOF and free big values (`lazyfree`). Optional `io-threads` read and write sockets in parallel, but commands still run one at a time on the main thread.
+- **Twist:** the single-threaded command execution is a feature, not a limitation: every command is atomic with no locks. The price is that one slow command (`KEYS *`, a big `DEL`, a heavy Lua script) stalls every client; see the [Redis topic](../redis/).
+- **Link:** [Redis](../redis/).
+
+### Nginx
+
+- **Where:** `src/event/ngx_event.c` (the loop, `ngx_process_events_and_timers`), `src/event/modules/ngx_epoll_module.c`, `ngx_kqueue_module.c`, and more.
+- **Calls:** `epoll_create`, `epoll_ctl` with **`EPOLLET`** for client connections, `epoll_wait` with up to 512 events and the nearest timer as timeout (60,000 ms = `client_header_timeout`, 75,000 ms = `keepalive_timeout` in our trace), `recvfrom`, `writev`, `sendfile`.
+- **Threads:** one master process (config, signals) and N worker processes, each a single-threaded loop. `worker_processes auto` gives one per core. Optional thread pools (`aio threads`) for blocking file reads.
+- **Twist:** with several workers sharing one listening socket, each worker registers it with **`EPOLLEXCLUSIVE`** (we saw this in the 4-worker trace) so a new connection wakes one worker, not all. `listen ... reuseport` gives each worker its own socket instead.
+- **Link:** [Nginx](../nginx/).
+
+```
+accept4(4, {... sin_port=htons(36626) ...}, SOCK_NONBLOCK) = 5
+epoll_ctl(7, EPOLL_CTL_ADD, 5, {events=EPOLLIN|EPOLLRDHUP|EPOLLET, data={u64=139873121616368}}) = 0   # data = pointer to ngx_connection_t
+epoll_wait(7, [{events=EPOLLIN, ...}], 512, 60000) = 1
+recvfrom(5, "GET / HTTP/1.1\r\nHost: localhost:"..., 1024, 0, NULL, NULL) = 77
+writev(5, [{iov_base="HTTP/1.1 200 OK\r\nServer: nginx/1"..., iov_len=156}, {iov_base="hi\n", iov_len=3}], 2) = 159
+```
+
+### Node.js and libuv
+
+- **Where:** libuv's `src/unix/core.c` (`uv_run`, the loop phases) and `src/unix/linux.c` (`uv__io_poll`); Node's JavaScript event loop sits on top.
+- **Calls:** `epoll_pwait` with up to 1,024 events. Since libuv 1.50, changes to the interest list are batched through **io_uring** where available: in our Node 22 trace (libuv 1.51) the new client's registration appears as an `io_uring_enter` instead of an `epoll_ctl`.
+- **Threads:** one loop thread runs all JavaScript. A thread pool (4 threads by default, `UV_THREADPOOL_SIZE`) runs what has no non-blocking API: file system calls, `dns.lookup`, crypto, zlib.
+- **Twist:** the loop runs in **phases** (timers, pending callbacks, poll, check for `setImmediate`, close callbacks), and promise microtasks run between every callback. A JSON.parse of a 50 MB body or a catastrophic regex blocks every request in the process.
+- **Link:** none yet.
+
+```
+epoll_pwait(15, [{events=EPOLLIN, data={u32=21, u64=21}}], 1024, -1, NULL, 8) = 1   # listener fd 21 is readable
+accept4(21, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = 22
+io_uring_enter(16, 1, 1, IORING_ENTER_GETEVENTS, NULL, 0) = 1                        # EPOLL_CTL_ADD of fd 22, submitted via io_uring
+epoll_pwait(15, [{events=EPOLLIN, data={u32=22, u64=22}}], 1024, 0, NULL, 8) = 1
+read(22, "ping", 65536) = 4
+write(22, "ping", 4) = 4
+```
+
+### Java: NIO and Netty
+
+- **Where:** `sun.nio.ch.EPollSelectorImpl` in the JDK; in Netty, `NioIoHandler`, `EpollIoHandler` and `SingleThreadIoEventLoop`.
+- **Calls:** `epoll_wait` (up to 1,024 events in the JDK), `epoll_ctl`, `accept`, `read`, `write`. JDK level-triggered; Netty native epoll edge-triggered.
+- **Threads:** Netty typically runs one "boss" loop that accepts and N "worker" loops (2 × cores by default) that each own a set of channels for their whole life, so a channel's handlers never run concurrently.
+- **Twist:** a channel is pinned to one loop thread, so per-connection state needs no locks, and any task for that channel from another thread is queued to its loop (`channel.eventLoop().execute(...)`). Spring WebFlux, Spring Cloud Gateway, gRPC-Java, Cassandra, Elasticsearch's transport layer and many more run on it.
+- **Link:** see "In Java" above and [API gateways](../api-gateway/).
+
+### Python asyncio
+
+- **Where:** `Lib/asyncio/base_events.py` (`_run_once`), `Lib/asyncio/selector_events.py`, and the `selectors` module (`EpollSelector`, `KqueueSelector`, ...). On Windows the default loop is the `ProactorEventLoop` on IOCP.
+- **Calls:** `epoll_wait`, `epoll_ctl`, `accept4`, `recvfrom`, `sendto`. Level-triggered. `maxevents` equals the number of registered fds, which is why our trace shows 2, then 3.
+- **Threads:** one loop per thread, all coroutines run on it. `asyncio.to_thread()` and `loop.run_in_executor()` push blocking calls to a thread pool. `uvloop` replaces the loop with one built on libuv; its authors report 2 to 4 times the throughput.
+- **Twist:** `async`/`await` makes the callbacks look like straight-line code: each `await` on a socket that would block returns control to the loop (see [Coroutines and async/await](../coroutines/)). Writes are tried directly and only wait for `EPOLLOUT` if the socket is full, which is why the reply below needs no extra `epoll_ctl`.
+- **Link:** none yet.
+
+```
+epoll_wait(3, [{events=EPOLLIN, data={u32=6, u64=6}}], 2, -1) = 1
+accept4(6, {... sin_port=htons(37362) ...}, SOCK_CLOEXEC) = 7
+epoll_ctl(3, EPOLL_CTL_ADD, 7, {events=EPOLLIN, data={u32=7, u64=7}}) = 0
+epoll_wait(3, [{events=EPOLLIN, data={u32=7, u64=7}}], 3, 0) = 1
+recvfrom(7, "ping", 262144, 0, NULL, NULL) = 4
+sendto(7, "ping", 4, 0, NULL, 0) = 4                                       # sent directly, no EPOLLOUT needed
+```
+
+### Go
+
+- **Where:** `src/runtime/netpoll.go` and `netpoll_epoll.go` (`netpoll_kqueue.go` on BSD and macOS, `netpoll_windows.go` on IOCP), `src/internal/poll/fd_poll_runtime.go`.
+- **Calls:** `epoll_create1`, an `eventfd` to interrupt the poller, `epoll_ctl` **once per socket** with `EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET`, and `epoll_pwait` from the scheduler.
+- **Threads:** goroutines are multiplexed onto a few OS threads (`GOMAXPROCS`, one per core). There is no loop you can see: the scheduler polls the network when it looks for work to run.
+- **Twist:** you write one blocking goroutine per connection, like thread-per-connection, but a read that would block parks the goroutine and the netpoller wakes it later. Because registration is edge-triggered and done once, Go never needs `epoll_ctl(MOD)`. Our echo even used `splice()` to move bytes socket to socket without copying them through user space.
+- **Link:** none yet.
+
+```
+accept4(3, {... sin_port=htons(53118) ...}, SOCK_CLOEXEC|SOCK_NONBLOCK) = 4
+epoll_ctl(5, EPOLL_CTL_ADD, 4, {events=EPOLLIN|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={...}}) = 0   # once, for the socket's whole life
+epoll_pwait(5, [{events=EPOLLIN|EPOLLOUT, ...}], 128, -1, NULL, 0) = 1                          # from the scheduler, on any thread
+splice(4, NULL, 8, NULL, 1048576, SPLICE_F_NONBLOCK) = 4                                         # io.Copy: socket -> pipe
+splice(7, NULL, 4, NULL, 4, SPLICE_F_NONBLOCK) = 4                                               # pipe -> socket
+splice(4, NULL, 8, NULL, 1048576, SPLICE_F_NONBLOCK) = -1 EAGAIN                                 # would block: park the goroutine
+```
+
+### Side by side
+
+| | Redis | Nginx | Node.js | Netty | asyncio | Go |
+|---|---|---|---|---|---|---|
+| Linux backend | epoll | epoll | epoll (+ io_uring for batching) | JDK epoll or native epoll, io_uring | epoll | epoll |
+| Trigger mode | level | edge | level | JDK level, native edge | level | edge |
+| Loops | 1 | 1 per worker process | 1 per process (or worker thread) | 1 per event loop thread (2 × cores) | 1 per thread | hidden in the scheduler |
+| Blocking work goes to | bio and I/O threads | thread pools (`aio threads`) | libuv thread pool (4) | your own executor | `to_thread`, executors | just block: the runtime adds threads |
+| Programming style | C callbacks | C callbacks, modules | callbacks, promises, async/await | handler pipeline, futures | async/await | blocking code on goroutines |
+| `maxevents` in our trace | 10,128 | 512 | 1,024 | 1,024 (JDK) | number of fds | 128 |
+
+## In production <Level of="intermediate" />
+
+### Limits to raise
+
+Every connection is a file descriptor, so the first wall an event-loop server hits is usually a file limit, not CPU.
+
+| Setting | Default (typical) | Why it matters |
+|---|---|---|
+| `ulimit -n` / systemd `LimitNOFILE` | 1,024 soft (systemd services: 1,024 soft, 524,288 hard on recent systemd) | Max fds per process. `accept()` fails with `EMFILE` past it. Nginx: `worker_rlimit_nofile`; Redis lowers `maxclients` to fit. |
+| `fs.file-max`, `fs.nr_open` | scales with RAM | System-wide and per-process ceilings for the above. |
+| `fs.epoll.max_user_watches` | about 4% of low memory (3.6 million on our 16 GB VM) | Max registrations per user across all epoll instances. |
+| `net.core.somaxconn` | 4,096 since Linux 5.4 | Caps the accept queue (`listen()` backlog). A loop that falls behind on `accept()` drops connections here. |
+| `net.ipv4.ip_local_port_range` | 32768 to 60999 | Outgoing connections per destination; matters for proxies like Nginx and gateways. |
+
+### What to watch
+
+- **Event loop lag**: schedule a timer every 100 ms and record how late it fires. Node exposes this as `perf_hooks.monitorEventLoopDelay()`; Redis has `LATENCY DOCTOR` and the slow log; Netty exposes pending tasks per loop; Vert.x warns "Thread blocked" after 2 seconds by default.
+- **One core at 100%** while the others idle: a single loop is saturated. Look at per-thread CPU (`top -H`, `pidstat -t`), not process CPU.
+- **Accept queue overflows**: `nstat -az TcpExtListenOverflows TcpExtListenDrops`, or `ss -ltn` (Recv-Q is the current queue, Send-Q the limit).
+- **fd count vs limit**: `ls /proc/PID/fd | wc -l` against `ulimit -n`. A steady climb is a leak.
+- **Imbalance across loops**: requests or CPU per worker. With a shared listening socket, one worker can take most connections (see the thundering herd deep dive).
+
+### Capacity rules of thumb (from our measurements)
+
+- A simple C epoll loop did about **160,000 tiny requests per second per core**; the Java NIO version about 128,000. Real handlers (parsing HTTP, TLS, JSON) cut this by 10 to 100 times, so measure your own.
+- Idle connections are almost free with epoll: 10,000 idle clients changed throughput by less than 5% and cost memory only for what you allocate per connection.
+- Two loops on two cores served **399,000** requests/s against **164,000** for one: scale by adding loops, one per core.
+- Every millisecond a handler blocks costs every other client on that loop a millisecond.
+
+## Variants and alternatives <Level of="intermediate" />
+
+| Approach | How it waits | Good at | Weak at | Examples |
+|---|---|---|---|---|
+| Thread (or process) per connection | each thread blocks in `read()` | Simple code, CPU-heavy requests, few connections | Memory and context switches with thousands of idle connections | Apache prefork, classic Tomcat BIO, PostgreSQL (process per connection) |
+| Thread pool + event loop for accepting | a selector finds ready sockets, workers run requests | Blocking frameworks (JDBC, Servlet) behind many connections | Thread pool size caps concurrency | Tomcat NIO, Jetty |
+| Single event loop (reactor) | one thread, epoll | Many connections, short handlers, no locks | One core only; any blocking call stalls all | Redis, Node.js, asyncio |
+| One loop per core | N independent reactors | Scales to all cores without shared state | Load balancing between loops | Nginx, Netty, Envoy, HAProxy, Seastar (ScyllaDB) |
+| Green threads / goroutines / virtual threads | blocking code, runtime parks on an internal epoll | Readable code with event-loop efficiency | Hidden costs (pinning, scheduler), less control over memory per connection | Go, Java 21+, Erlang (RabbitMQ) |
+| Completion-based (proactor) | kernel finishes the I/O, you get a completion | Disk I/O, batching many calls, fewer system calls | Newer, harder APIs; buffers must stay valid until completion | io_uring, Windows IOCP, Netty io_uring |
+
+**When to pick an event loop yourself:** many concurrent connections that mostly wait (proxies, gateways, chat, push, caches), handlers that are short or can be made asynchronous, and a team comfortable with callbacks or async/await. **When not to:** CPU-heavy requests, a codebase built on blocking libraries (JDBC, legacy SDKs) where virtual threads or a thread pool are simpler, or low concurrency where the extra complexity buys nothing.
+
+## Common mistakes and incidents <Level of="expert" />
+
+<Incident title="Cloudflare: one regex burned every CPU core worldwide" when="July 2, 2019">
+A new WAF rule contained a regular expression (<code>.*(?:.*=.*)</code> at its core) that backtracked catastrophically. The WAF runs as Lua inside Cloudflare's Nginx-based proxy, so every request that hit the rule kept a worker's event loop busy instead of serving the other connections on it. CPU went to 100% on every core serving HTTP and HTTPS; Cloudflare's own report says traffic dropped by about 80% for 27 minutes until the WAF was disabled globally. Lessons: a handler on an event loop must have bounded run time, and CPU-heavy code (regex, parsing, compression) needs limits or must run off the loop. Cloudflare's follow-up included switching the WAF to a regex engine with linear-time guarantees.
+</Incident>
+
+<Incident title="Java NIO: the epoll spin bug" when="JDK 6 era, 2008 onwards">
+Under certain connection resets on Linux, <code>Selector.select()</code> started returning 0 immediately, again and again, with no keys ready (JDK-6670302, JDK-6403933 and related reports). The loop thread spun at 100% CPU doing nothing. Because it was hard to reproduce and depended on the kernel and JDK version, frameworks worked around it: Jetty, Grizzly and Netty count "premature" returns and, past a threshold (512 in Netty), throw the selector away and re-register every channel on a new one. The workaround is still in Netty's <code>NioIoHandler</code> today. Lesson: when you build on an event API, watch for wakeups that deliver nothing.
+</Incident>
+
+<Incident title="One Nginx worker takes all the load" when="Cloudflare, 2017">
+Cloudflare measured that with a shared listening socket and epoll, Linux wakes the most recently waiting worker first (LIFO). Busy workers keep getting more connections; in their test all new connections went to one worker and the others got no traffic. <code>EPOLLEXCLUSIVE</code> stops all workers waking up, but does not fix the imbalance; <code>SO_REUSEPORT</code> balances evenly but gives each worker its own queue, so one slow worker's queue backs up while others are idle (they measured max latency rising from 73 ms to 145 ms). We reproduced both effects in the thundering herd deep dive above.
+</Incident>
+
+<Incident title="Node.js and io_uring: setuid did not drop privileges (CVE-2024-22017)" when="February 2024">
+libuv started using io_uring for file operations in 2023. An io_uring instance created before a process called <code>setuid()</code> kept the original credentials, so file operations submitted through it still ran with the old privileges. Node.js 20.11.1 and 21.6.2 fixed it, and libuv has since narrowed where it uses io_uring by default. Lesson: a new kernel interface under a mature event loop can change security assumptions, not only performance.
+</Incident>
+
+### Mistakes to look for in code review
+
+- A blocking call on the loop: `Thread.sleep`, a JDBC call in a Netty handler, `fs.readFileSync` or `crypto.pbkdf2Sync` in Node, `requests.get` inside an asyncio coroutine, synchronous DNS.
+- Unbounded work per event: parsing a whole 100 MB body, sorting a big list, a regex on user input.
+- Edge-triggered mode without draining to `EAGAIN`: the connection hangs when a message arrives in two packets.
+- `EPOLLOUT` (or `OP_WRITE`) left registered after the buffer drained: 100% CPU.
+- Forgetting the fd number is reused: closing fd 7, then accepting a new client that gets fd 7, while a stale event or timer still refers to the old one.
+- Sharing one epoll fd between threads without `EPOLLONESHOT` or `EPOLLEXCLUSIVE`: two threads handle the same socket at the same time.
+- `fork()` after creating the epoll instance: parent and child share the same interest list.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Tens of thousands of connections per thread: idle connections cost a few hundred bytes of your state plus kernel socket buffers.',
+    'Fewer threads means fewer context switches and better CPU cache use; per-request cost drops as load rises because one wakeup serves many sockets.',
+    'Single-threaded handlers need no locks: every handler runs to completion (Redis commands are atomic for free).',
+    'Predictable memory: no thread stack per connection.',
+    'One mechanism for sockets, timers, signals and inter-thread wakeups (eventfd, timerfd, signalfd).',
+  ]}
+  cons={[
+    'One blocking or slow handler stalls every connection on that loop.',
+    'A single loop uses one core; you must shard across loops and then balance between them.',
+    'Callback-style code is harder to write, read and debug; stack traces lose the request context (async/await and virtual threads help).',
+    'Readiness APIs do not work for regular files, so disk I/O still needs threads (or io_uring).',
+    'Platform differences (epoll, kqueue, IOCP) mean you almost always want a library.',
+  ]}
+/>
+
+## Market today and the future
+
+The event loop won the connection-handling layer: every major proxy and load balancer (Nginx, HAProxy, Envoy, Pingora), every in-memory store that cares about latency (Redis, Valkey, Memcached via libevent, KeyDB, Dragonfly with one loop per core), and most language runtimes (Node.js, Go's scheduler, Netty under most of the Java ecosystem, Tokio under much of Rust's) are built on it.
+
+Three trends are changing how people use it:
+
+- **Blocking-style code is coming back on top of event loops.** Go showed it first; Java virtual threads (JDK 21) and Kotlin coroutines do it for the JVM; Rust and Python do it with async/await. Fewer application developers will write callbacks, while the frameworks underneath stay event loops.
+- **io_uring is moving from files to networking.** Netty 4.2 made it a first-class transport, libuv uses it for file I/O and for batching `epoll_ctl`, and Linux keeps adding networking features (multishot accept and receive, zero-copy send, provided buffers). Some distributions and cloud providers still restrict io_uring for security reasons, so readiness-based epoll will stay the default for years.
+- **Thread-per-core designs** (Seastar, Glommio, Dragonfly, Redpanda) push the "one loop per core" idea further: no shared state at all between cores, and each loop owns its memory and its NIC queue.
+
+## References
+
+- Dan Kegel, [The C10K problem](http://www.kegel.com/c10k.html) (1999 onwards).
+- Linux man pages: [epoll(7)](https://man7.org/linux/man-pages/man7/epoll.7.html), [epoll_ctl(2)](https://man7.org/linux/man-pages/man2/epoll_ctl.2.html), [epoll_wait(2)](https://man7.org/linux/man-pages/man2/epoll_wait.2.html), [select(2)](https://man7.org/linux/man-pages/man2/select.2.html) (see BUGS on spurious readiness).
+- Linux kernel source: [fs/eventpoll.c](https://github.com/torvalds/linux/blob/master/fs/eventpoll.c).
+- Jonathan Lemon, [Kqueue: A generic and scalable event notification facility](https://people.freebsd.org/~jlemon/papers/kqueue.pdf), USENIX 2001.
+- Redis, [Event library](https://redis.io/docs/latest/operate/oss_and_stack/reference/internals/internals-rediseventlib/) and [src/ae.c](https://github.com/redis/redis/blob/unstable/src/ae.c).
+- Nginx changelog 1.11.3 (2016): EPOLLEXCLUSIVE used, `accept_mutex` off by default ([announcement](https://mailman.nginx.org/pipermail/nginx/2016-July/051315.html)).
+- libuv, [Design overview](https://docs.libuv.org/en/v1.x/design.html) and [releases](https://github.com/libuv/libuv/releases) (io_uring changes in 1.45 to 1.50).
+- Go, [src/runtime/netpoll_epoll.go](https://go.dev/src/runtime/netpoll_epoll.go).
+- Netty, [4.2.0 release notes](https://netty.io/news/2025/04/03/4-2-0.html) (io_uring graduates, `MultiThreadIoEventLoopGroup`).
+- OpenJDK: [JDK-6330315](https://bugs.openjdk.org/browse/JDK-6330315) (epoll selector on Linux), [JDK-6670302](https://bugs.openjdk.org/browse/JDK-6670302) (selector spin), [JDK-8266369](https://bugs.openjdk.org/browse/JDK-8266369) (wepoll selector on Windows), [JEP 444](https://openjdk.org/jeps/444) (virtual threads), [JEP 491](https://openjdk.org/jeps/491).
+- Marek Majkowski, [Why does one NGINX worker take all the load?](https://blog.cloudflare.com/the-sad-state-of-linux-socket-balancing) Cloudflare, 2017.
+- John Graham-Cumming, [Details of the Cloudflare outage on July 2, 2019](https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019).
+- [CVE-2024-22017](https://bugzilla.redhat.com/show_bug.cgi?id=2265727): setuid() does not drop all privileges due to io_uring (Node.js).
+- Our measurements: [scripts/experiments/event-loop](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/event-loop) (C servers, load generator, wait-call and thundering-herd benchmarks, Java servers, strace captures).

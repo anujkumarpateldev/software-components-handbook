@@ -1,0 +1,11 @@
+24124 20:46:37.135280 epoll_wait(4, [{events=EPOLLIN, data={u32=7, u64=140277926854663}}], 1024, -1) = 1
+24124 20:46:38.162653 accept(7, {sa_family=AF_INET, sin_port=htons(34192), sin_addr=inet_addr("127.0.0.1")}, [28 => 16]) = 8
+24124 20:46:38.166838 accept(7, 0x7f965edfe690, [28]) = -1 EAGAIN (Resource temporarily unavailable)
+24124 20:46:38.167010 epoll_ctl(4, EPOLL_CTL_ADD, 8, {events=EPOLLIN, data={u32=8, u64=8}}) = 0
+24124 20:46:38.167098 epoll_wait(4, [{events=EPOLLIN, data={u32=8, u64=8}}], 1024, -1) = 1
+24124 20:46:38.362749 read(8, "ping", 16384) = 4
+24124 20:46:38.363279 write(8, "ping", 4) = 4
+24124 20:46:38.363483 epoll_wait(4, [{events=EPOLLIN, data={u32=8, u64=8}}], 1024, -1) = 1
+24124 20:46:38.364922 read(8, "", 16384) = 0
+24124 20:46:38.365957 epoll_ctl(4, EPOLL_CTL_DEL, 8, 0x7f965edfe4e4) = 0
+24124 20:46:38.366185 epoll_wait(4,  <detached ...>

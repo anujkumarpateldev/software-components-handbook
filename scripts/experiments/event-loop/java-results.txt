@@ -1,0 +1,10 @@
+# Java echo servers (java/EchoServers.java), OpenJDK 21.0.13, server pinned to CPU 0, loadgen on CPUs 2-3
+# Throughput: 50 active connections, 64-byte ping-pong, 8 s after a 5 s warm-up run
+nio       req/s 128088  p50 372 us  p99 726 us   p99.9 1703 us  JVM threads 13
+platform  req/s 77314   p50 658 us  p99 1700 us  p99.9 3805 us  JVM threads 66
+virtual   req/s 69466   p50 709 us  p99 2197 us  p99.9 2971 us  JVM threads 18
+
+# Memory: 10,000 open connections (9,990 idle + 10 active), -Xmx512m
+nio       RSS 69.9 MB   threads 13     kernel stacks +0 MB    req/s 118408 p50 72 us  p99 198 us
+platform  RSS 770.1 MB  threads 10013  kernel stacks +156 MB  req/s 62670  p50 145 us p99 488 us
+virtual   RSS 271.9 MB  threads 18     kernel stacks +0 MB    req/s 59343  p50 166 us p99 421 us

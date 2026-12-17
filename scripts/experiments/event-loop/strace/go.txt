@@ -1,0 +1,25 @@
+24059 20:46:21.625015 futex(0x5fbc18, FUTEX_WAIT_PRIVATE, 0, NULL <unfinished ...>
+24058 20:46:21.625294 futex(0xc000100160, FUTEX_WAIT_PRIVATE, 0, NULL <unfinished ...>
+24057 20:46:21.625308 futex(0xc00005d960, FUTEX_WAIT_PRIVATE, 0, NULL <unfinished ...>
+24056 20:46:21.625320 futex(0xc00005d160, FUTEX_WAIT_PRIVATE, 0, NULL <unfinished ...>
+24054 20:46:21.625340 epoll_pwait(5, [{events=EPOLLIN, data={u32=1724907522, u64=9205093924783259650}}], 128, -1, NULL, 0) = 1
+24054 20:46:22.152699 futex(0x5dd360, FUTEX_WAKE_PRIVATE, 1) = 1
+24054 20:46:22.152825 accept4(3, {sa_family=AF_INET, sin_port=htons(53118), sin_addr=inet_addr("127.0.0.1")}, [112 => 16], SOCK_CLOEXEC|SOCK_NONBLOCK) = 4
+24054 20:46:22.152964 epoll_ctl(5, EPOLL_CTL_ADD, 4, {events=EPOLLIN|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=1706557441, u64=9205093924764909569}}) = 0
+24054 20:46:22.153351 futex(0xc000100160, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+24058 20:46:22.153414 <... futex resumed>) = 0
+24054 20:46:22.153451 <... futex resumed>) = 1
+24054 20:46:22.153485 accept4(3, 0xc00006bc54, [112], SOCK_CLOEXEC|SOCK_NONBLOCK) = -1 EAGAIN (Resource temporarily unavailable)
+24058 20:46:22.153590 epoll_pwait(5, [{events=EPOLLIN|EPOLLOUT, data={u32=1706557441, u64=9205093924764909569}}], 128, -1, NULL, 0) = 1
+24058 20:46:22.153658 epoll_pwait(5, [], 128, 0, NULL, 0) = 0
+24058 20:46:22.153721 epoll_pwait(5,  <unfinished ...>
+24054 20:46:22.153981 futex(0x5dcc78, FUTEX_WAIT_PRIVATE, 0, NULL <unfinished ...>
+24055 20:46:22.154114 futex(0x5dd360, FUTEX_WAIT_PRIVATE, 0, {tv_sec=60, tv_nsec=0} <unfinished ...>
+24058 20:46:22.155961 <... epoll_pwait resumed>[{events=EPOLLIN|EPOLLOUT|EPOLLRDHUP, data={u32=1706557441, u64=9205093924764909569}}], 128, -1, NULL, 0) = 1
+24058 20:46:22.155995 futex(0x5dd360, FUTEX_WAKE_PRIVATE, 1) = 1
+24055 20:46:22.156038 <... futex resumed>) = 0
+24058 20:46:22.156125 epoll_ctl(5, EPOLL_CTL_DEL, 4, 0xc00006ce64) = 0
+24058 20:46:22.156272 epoll_pwait(5, [], 128, 0, NULL, 0) = 0
+24058 20:46:22.156335 epoll_pwait(5,  <unfinished ...>
+24055 20:46:22.156345 futex(0x5dd360, FUTEX_WAIT_PRIVATE, 0, {tv_sec=60, tv_nsec=0} <unfinished ...>
+24054 20:46:22.662270 <... futex resumed>) = ? ERESTARTSYS (To be restarted if SA_RESTART is set)

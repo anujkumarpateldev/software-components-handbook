@@ -1,0 +1,13 @@
+23225 20:46:03.646996 epoll_pwait(10,  <unfinished ...>
+23224 20:46:03.647037 epoll_pwait(15, [{events=EPOLLIN, data={u32=21, u64=21}}], 1024, -1, NULL, 8) = 1
+23224 20:46:04.365273 accept4(21, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = 22
+23224 20:46:04.368081 io_uring_enter(16, 1, 1, IORING_ENTER_GETEVENTS, NULL, 0) = 1
+23224 20:46:04.368203 epoll_pwait(15, [{events=EPOLLIN, data={u32=22, u64=22}}], 1024, 0, NULL, 8) = 1
+23224 20:46:04.368280 read(22, "ping", 65536) = 4
+23224 20:46:04.368747 write(22, "ping", 4) = 4
+23224 20:46:04.369117 epoll_pwait(15, [], 1024, 0, NULL, 8) = 0
+23224 20:46:04.369176 epoll_pwait(15, [{events=EPOLLIN, data={u32=22, u64=22}}], 1024, -1, NULL, 8) = 1
+23224 20:46:04.369804 read(22, "", 65536) = 0
+23224 20:46:04.370816 epoll_ctl(15, EPOLL_CTL_DEL, 22, 0x7ffca241a2b0) = 0
+23224 20:46:04.371154 epoll_pwait(15, [], 1024, 0, NULL, 8) = 0
+23224 20:46:04.371213 epoll_pwait(15,  <detached ...>

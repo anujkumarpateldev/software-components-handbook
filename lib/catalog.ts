@@ -104,7 +104,7 @@ export function getSearchIndex(): SearchEntry[] {
         const body = rest
           .join(' ')
           .replace(/<[^>]*>/g, ' ')
-          .replace(/[`*_|>#{}\[\]()]/g, ' ')
+          .replace(/[`*|>#{}\[\]()]/g, ' ') // keep "_" so names like epoll_ctl stay searchable
           .replace(/\s+/g, ' ')
           .trim();
         entries.push({ topicId: t.id, topicName: t.name, category: c.short, color: c.color, heading, anchor: slugify(heading), text: body });
