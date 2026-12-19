@@ -34,6 +34,8 @@ npm run build      # static site in ./out
 | `components/Blocks.tsx` | `Callout`, `Level`, `Incident`, `ProsCons` blocks for MDX. |
 | `app/` | Next.js pages (home + topic page). |
 | `.github/workflows/deploy.yml` | Builds and deploys to GitHub Pages on every push to `main`. |
+| `public/ai-assistant.js` | AI assistant chat widget, copied unchanged from the [ai-assistant-kit](https://github.com/anujkumarpateldev/dsa-handbook/tree/main/ai-assistant-kit). |
+| `ai-worker/worker.js` | Cloudflare Worker that answers the assistant's questions. Only its CONFIG block differs from the kit. |
 
 ## Adding a topic
 
@@ -45,3 +47,13 @@ npm run build      # static site in ./out
 ## Reader progress
 
 Completed topics and the theme choice are stored in the reader's browser (localStorage). No accounts or backend.
+
+## AI assistant
+
+Every topic has an **Explain with AI** button in its banner, an **Explain selection** button when you highlight text, and a floating **Ask AI** chat that answers with the current page as context. It comes from the [ai-assistant-kit](https://github.com/anujkumarpateldev/dsa-handbook/tree/main/ai-assistant-kit).
+
+- The browser only sends the page path and the question to the Cloudflare Worker in `ai-worker/worker.js`. The Worker downloads the published page itself, reads the text inside `<main>`, and calls DeepSeek with a fixed prompt. The DeepSeek key exists only as the Worker secret `DEEPSEEK_API_KEY`.
+- The deploy workflow passes the repository **variables** `AI_WORKER_URL` and optional `TURNSTILE_SITE_KEY` to the build as `NEXT_PUBLIC_AI_WORKER_URL` and `NEXT_PUBLIC_TURNSTILE_SITE_KEY`. When `AI_WORKER_URL` is empty, the assistant is left out of the build.
+- The Worker's settings must match this site: `ALLOWED_ORIGINS` and `SITE_ORIGIN` = `https://anujkumarpateldev.github.io`, `SITE_BASE_PATH` = `/software-components-handbook/`, `CONTENT_SELECTOR` = `main`. They are filled in `ai-worker/worker.js`; dashboard Text variables with the same names override them.
+- To try it locally: add `http://localhost:3000` to the Worker's `ALLOWED_ORIGINS`, then run `PAGES_BASE_PATH=/software-components-handbook NEXT_PUBLIC_AI_WORKER_URL=https://<worker>.workers.dev npm run dev` and open `http://localhost:3000/software-components-handbook/`. The Worker still reads page text from the published site, so it only answers about pages that are already deployed.
+- To update: copy the new `ai-assistant.js` from the kit into `public/`, and paste the new `worker.js` into the Worker, keeping the CONFIG values.

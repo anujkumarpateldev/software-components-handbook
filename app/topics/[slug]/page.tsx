@@ -2,6 +2,7 @@ import { notFound } from 'next/navigation';
 import { findTopic, getCatalog, getWrittenTopicIds } from '@/lib/catalog';
 import TopicLayout from '@/components/TopicLayout';
 import TopicArt from '@/components/TopicArt';
+import { aiEnabled } from '@/lib/ai';
 
 export const dynamicParams = false;
 
@@ -42,6 +43,11 @@ export default async function TopicPage({ params }: { params: Promise<{ slug: st
         {topic.minutes && <span>{topic.minutes} min read</span>}
         <span>Beginner → Expert</span>
         {topic.updated && <span>Updated {formatDate(topic.updated)}</span>}
+        {aiEnabled && (
+          <button type="button" className="ai-hero-btn" data-ai-explain title="Explain this topic with AI. You can also highlight any text and ask about it.">
+            <span aria-hidden="true">✨</span> Explain with AI
+          </button>
+        )}
       </div>
       <TopicArt category={category.id} />
     </header>

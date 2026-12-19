@@ -322,9 +322,11 @@ export default function ReadAloud() {
       const last = rects[rects.length - 1] ?? range.getBoundingClientRect();
       const first = rects[0] ?? last;
       const touch = window.matchMedia('(pointer: coarse)').matches;
+      // The AI assistant's "Explain selection" button sits above the selection, so go below it then.
+      const below = touch || !!document.querySelector('ai-page-assistant');
       // Above the selection with a mouse; below it on touch screens, where the system menu sits above.
-      const y = touch ? last.bottom + 10 : first.top - 46;
-      const x = Math.min(window.innerWidth - 120, Math.max(10, (touch ? last.right : first.left + (first.width || 0) / 2) - 50));
+      const y = below ? last.bottom + 10 : first.top - 46;
+      const x = Math.min(window.innerWidth - 120, Math.max(10, (below ? last.right : first.left + (first.width || 0) / 2) - 50));
       setSel({ x, y: Math.max(70, y), range: range.cloneRange() });
     };
     let t: ReturnType<typeof setTimeout>;

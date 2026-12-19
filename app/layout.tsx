@@ -2,7 +2,9 @@ import type { Metadata } from 'next';
 import './globals.css';
 import TopBar from '@/components/TopBar';
 import Sidebar from '@/components/Sidebar';
+import AiAssistantRouteSync from '@/components/AiAssistant';
 import { getNav, getSearchIndex, getWrittenTopicIds } from '@/lib/catalog';
+import { aiEnabled, aiTurnstileKey, aiWorkerUrl, basePath } from '@/lib/ai';
 
 export const metadata: Metadata = {
   title: 'Components Handbook',
@@ -26,6 +28,20 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           <Sidebar nav={nav} />
           <main className="content">{children}</main>
         </div>
+        {aiEnabled && (
+          <>
+            <script
+              src={`${basePath}/ai-assistant.js`}
+              defer
+              data-worker={aiWorkerUrl}
+              data-content="main"
+              data-title="none"
+              data-name="Components Handbook AI"
+              data-turnstile={aiTurnstileKey}
+            />
+            <AiAssistantRouteSync />
+          </>
+        )}
       </body>
     </html>
   );
