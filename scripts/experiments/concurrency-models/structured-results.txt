@@ -1,0 +1,3 @@
+  findUser sees request req-1 on VirtualThread[#27]/runnable@ForkJoinPool-1-worker-1
+ok:     User[name=u-7] Order[id=42] in 162 ms
+failed: FailedException (order service down) after 22 ms; findUser was cancelled, not awaited
