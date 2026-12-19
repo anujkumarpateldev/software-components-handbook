@@ -1,0 +1,3 @@
+port 9500: 4 of 50 connections answered within 2 s
+port 9501: 50 of 50 connections answered within 2 s
+port 9502: 50 of 50 connections answered within 2 s

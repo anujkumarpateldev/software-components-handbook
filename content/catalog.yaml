@@ -159,9 +159,11 @@ categories:
         updated: 2026-12-19
       - id: concurrency-models
         name: Threads, Processes and Concurrency Models
-        summary: Thread per request, prefork, worker pools, green and virtual threads, goroutines and actors, with what each costs in memory and context switches.
-        status: planned
+        summary: Processes, OS threads, thread pools, virtual threads, goroutines and actors from clone() and the scheduler up, measured on Linux 6.18, with Java from JDK 21 to 28 (pinning, scoped values, structured concurrency).
+        status: drafting
         wave: 2
+        minutes: 60
+        updated: 2026-12-19
       - id: coroutines
         name: Coroutines and async/await
         summary: How languages turn callbacks into straight-line code on top of an event loop, from JavaScript promises to Kotlin, Rust futures and Java virtual threads.

@@ -1,0 +1,17 @@
+clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLDstrace: Process 29581 attached
+, child_tidptr=0x7f7ef3096a10) = 29581
+[pid 29581] exit_group(0)               = ?
+[pid 29581] +++ exited with 0 +++
+--- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=29581, si_uid=0, si_status=0, si_utime=0, si_stime=0} ---
+clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, child_tid=0x7f7ef2dff990, parent_tid=0x7f7ef2dff990, exit_signal=0, stack=0x7f7ef25ff000, stack_size=0x7fff80, tls=0x7f7ef2dff6c0}strace: Process 29582 attached
+ => {parent_tid=[29582]}, 88) = 29582
+[pid 29582] exit(0)                     = ?
+[pid 29582] +++ exited with 0 +++
+vfork(strace: Process 29583 attached
+ <unfinished ...>
+[pid 29583] exit_group(0)               = ?
+[pid 29583] +++ exited with 0 +++
+<... vfork resumed>)                    = 29583
+--- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=29583, si_uid=0, si_status=0, si_utime=0, si_stime=0} ---
+exit_group(0)                           = ?
++++ exited with 0 +++

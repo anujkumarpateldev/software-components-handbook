@@ -1,0 +1,59 @@
+# Linux 6.18.44-fc-v3140, 4 vCPUs,  Intel(R) Xeon(R) Processor @ 2.30GHz, 2026-12-19
+== spawn (pinned to CPU 1)
+parent RSS ~2 MB       fork+exit     50.5 us   vfork+exit   10.0 us   posix_spawn(/bin/true)   674.0 us   pthread_create+join   8.7 us
+parent RSS ~1 GB       fork+exit  14096.5 us   vfork+exit    9.3 us   posix_spawn(/bin/true)   642.3 us   pthread_create+join   7.7 us
+== context switch
+no switch (write+read same thread):      272 ns per round
+threads,   same CPU:     1597 ns per round trip ->  527 ns per switch (minus pipe work)
+processes, same CPU:     1775 ns per round trip ->  616 ns per switch
+threads,   two CPUs:    22451 ns per round trip (cross-core wakeup)
+processes, two CPUs:    22269 ns per round trip
+== memory per idle pthread
+threads 10000 (stack default 8 MB)
+  process RSS   +  83332 KB  =   8.3 KB per thread
+  virtual size  +  80041 MB  =   8.0 MB per thread
+  KernelStack   + 159984 KB  =  16.0 KB per thread
+  PageTables    +  40328 KB  =   4.0 KB per thread
+  Slab          +  74112 KB  =   7.4 KB per thread
+  total         about 35.8 KB per idle thread
+threads 10000 (stack 64)
+  process RSS   +  83332 KB  =   8.3 KB per thread
+  virtual size  +    666 MB  =   0.1 MB per thread
+  KernelStack   + 160000 KB  =  16.0 KB per thread
+  PageTables    +   1328 KB  =   0.1 KB per thread
+  Slab          +  73088 KB  =   7.3 KB per thread
+  total         about 31.8 KB per idle thread
+== thread limit (64 KB stacks)
+pthread_create: Resource temporarily unavailable
+threads 31268 (stack 64)
+  kernel/threads-max = 128516
+  kernel/pid_max = 32768
+  vm/max_map_count = 65530
+== goroutines (GOMAXPROCS=1, CPU 1)
+go create+run+exit:         807 ns per goroutine (GOMAXPROCS=1)
+100,000 blocked goroutines: stacks 3.07 KB each, total Sys 2.23 KB each, OS threads used: 3
+channel ping-pong:          302 ns per round trip (2 goroutine switches)
+== Java: openjdk version "21.0.13.1" 2026-11-17
+start+join: platform 68,749 ns, virtual from main 22,754 ns, virtual from virtual 7,484 ns; start only (1M virtual) 330 ns
+ping-pong platform: 8,238 ns per round trip
+ping-pong virtual : 14,662 ns per round trip
+ping-pong platform: 4,370 ns per round trip
+ping-pong virtual : 13,963 ns per round trip
+10,000 tasks x 100 ms wait, fixed-200 : 5,049 ms total = 1,980 tasks/s
+10,000 tasks x 100 ms wait, virtual   : 178 ms total = 56,179 tasks/s
+400 virtual threads, sleep 50 ms inside synchronized, 4 carriers: 5,026 ms (ideal 50 ms; fully pinned 5000 ms)
+400 virtual threads, sleep 50 ms inside ReentrantLock, 4 carriers: 61 ms (ideal 50 ms; fully pinned 5000 ms)
+10,000 platform threads blocked: started in 1,529 ms, RSS +254,340 KB (25.43 KB each), heap +3,238 KB (0.32 KB each), OS threads 22 -> 10021
+1,000,000 virtual threads blocked: started in 1,222 ms, RSS +994,980 KB (0.99 KB each), heap +729,326 KB (0.73 KB each), OS threads 22 -> 25
+== Java: openjdk version "25.0.5.1" 2026-11-17
+start+join: platform 92,792 ns, virtual from main 27,247 ns, virtual from virtual 4,616 ns; start only (1M virtual) 440 ns
+ping-pong platform: 3,710 ns per round trip
+ping-pong virtual : 982 ns per round trip
+ping-pong platform: 10,583 ns per round trip
+ping-pong virtual : 1,489 ns per round trip
+10,000 tasks x 100 ms wait, fixed-200 : 5,041 ms total = 1,983 tasks/s
+10,000 tasks x 100 ms wait, virtual   : 142 ms total = 70,422 tasks/s
+400 virtual threads, sleep 50 ms inside synchronized, 4 carriers: 61 ms (ideal 50 ms; fully pinned 5000 ms)
+400 virtual threads, sleep 50 ms inside ReentrantLock, 4 carriers: 61 ms (ideal 50 ms; fully pinned 5000 ms)
+10,000 platform threads blocked: started in 1,440 ms, RSS +231,432 KB (23.14 KB each), heap +2,690 KB (0.27 KB each), OS threads 22 -> 10021
+1,000,000 virtual threads blocked: started in 1,144 ms, RSS +908,448 KB (0.91 KB each), heap +722,301 KB (0.72 KB each), OS threads 22 -> 26

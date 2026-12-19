@@ -1,0 +1,793 @@
+export const tagline = 'A concurrency model decides who waits when your program waits: a whole process, an OS thread, or a cheap user-space thread that the runtime parks while a few OS threads keep the CPUs busy.';
+
+## TL;DR <Level of="beginner" />
+
+- **Linux has only tasks.** A process and a thread are both a `task_struct` created by `clone()`; the flags decide what they share. A thread shares memory, files and signal handlers with its parent; a process gets its own copy (copy-on-write) of everything.
+- **OS threads are cheap to switch and expensive to keep many of.** On our Linux 6.18 VM a context switch cost about **0.55 µs**, but each idle thread cost about **32 KB** of real memory (16 KB kernel stack, slab, a touched stack page), starting one took **8 µs** in C and **70 to 90 µs** in Java, and the default limit (`pid_max` 32,768) stopped us at **31,268 threads**.
+- **Virtual threads and goroutines move waiting into user space.** A blocked Java virtual thread cost about **1 KB** of heap; 1,000,000 of them ran on **4 OS threads**. 10,000 tasks that each wait 100 ms finished in **5,041 ms** on a 200-thread pool and **142 ms** on virtual threads (JDK 25). Goroutines: about 3 KB each, 0.3 µs per switch.
+- **Java changed a lot from 21 to 28.** Virtual threads final in JDK 21; `synchronized` no longer pins them since **JDK 24** (our test: **5,026 ms on JDK 21, 61 ms on JDK 25**); Scoped Values final in **JDK 25**; `Thread.stop` removed in **JDK 26**; Structured Concurrency final in **JDK 28** (GA March 2027).
+- **Pick by what you wait on.** CPU-bound work wants about one thread per core. I/O-bound work wants as many concurrent waits as Little's law says (throughput × latency), which is where processes and OS threads run out and virtual threads, goroutines, actors or an event loop take over.
+
+## Why it exists <Level of="beginner" />
+
+A server has two reasons to do many things at once:
+
+1. **To use every core.** A single thread uses one core; a 64-core machine needs 64 things running.
+2. **To wait without wasting anything.** A request that waits 100 ms for a database should not hold up the next request. If each request needs a dedicated worker while it waits, you need as many workers as requests in flight.
+
+Every concurrency model is an answer to "what is the unit that waits?", and each answer has a different price in memory, start-up time, switching time and safety.
+
+| Year | Milestone |
+|---|---|
+| 1969 to 1971 | Unix: `fork()` and `exec()`. One process per job, isolated address spaces. Still how shells, PostgreSQL and Apache prefork work. |
+| 1986 | Erlang: millions of tiny isolated processes inside one VM, message passing, preemption by the runtime. Today in RabbitMQ and WhatsApp's servers. |
+| 1995 | POSIX threads (`pthreads`) standardized. Apache 1.x ships as a prefork server. |
+| 1996 to 1998 | Java 1.0 to 1.2 ship "green threads" on Solaris and Linux (user-space threads on one OS thread); HotSpot moves to native threads by JDK 1.3. |
+| 1999 | The C10K problem: thread-per-connection servers cannot hold 10,000 connections. Event loops take over the network layer. |
+| 2003 | Linux 2.6 and NPTL: a 1:1 thread model with `futex` and `clone` flags designed for threads; creating 100,000 threads becomes practical. |
+| 2009 | Go: goroutines with growable stacks, M:N scheduled on a few OS threads. Node.js: one thread and an event loop. |
+| 2023 | JDK 21: virtual threads (JEP 444) final. Linux 6.6 replaces the CFS scheduler with EEVDF. |
+| 2024 | Python 3.13: experimental free-threaded build without the GIL (PEP 703). Linux 6.12 merges `sched_ext` (schedulers written in eBPF). |
+| 2025 | JDK 24 (March): virtual threads no longer pinned by `synchronized` (JEP 491). Go 1.25 (August): `GOMAXPROCS` follows the container CPU limit. JDK 25 LTS (September): Scoped Values final (JEP 506). Python 3.14 (October): the free-threaded build becomes officially supported (PEP 779). |
+| 2026 | JDK 26 (March): `Thread.stop` removed. JDK 27 (September): Structured Concurrency in its seventh preview. JDK 28 enters rampdown in December with Structured Concurrency final (JEP 543), GA planned for March 2027. |
+
+## Mental model <Level of="beginner" />
+
+### Kitchens, cooks and order tickets
+
+- **Processes are separate kitchens.** Each has its own fridge (memory), its own stove and its own staff. A fire in one cannot spread to another. Opening a new kitchen is slow, and two kitchens can only share food by passing it through a hatch (pipes, sockets, shared memory).
+- **Threads are cooks in one kitchen.** They share the fridge, so they can hand each other ingredients instantly, but two cooks can grab the same pan (data races), and if one cook sets the kitchen on fire (a crash), everyone is out.
+- **Virtual threads, goroutines and coroutines are order tickets.** There are only a few cooks (one per stove, that is, per core), but hundreds of tickets. When a ticket has to wait ("oven, 20 minutes"), the cook clips it to the rail and picks up another one. A ticket costs paper, not a salary.
+- **The scheduler is the head chef** deciding which cook works on what. For processes and OS threads it is the kernel; for virtual threads and goroutines it is the language runtime, which in turn runs on OS threads that the kernel schedules.
+
+### What is shared
+
+```
+                 process A            process B             one process, 3 threads        runtime with M:N threads
+memory           own (copy-on-write)  own                   shared                        shared
+file descriptors own copy of table    own                   shared                        shared
+stack            own                  own                   one per thread (8 MB virt)    one per virtual thread, on the heap, grows
+scheduled by     kernel               kernel                kernel                        runtime, on top of N kernel threads
+crash affects    A only               B only                all threads                   everything in the process
+```
+
+### Words used in this topic
+
+| Term | Meaning |
+|---|---|
+| Task | The kernel's unit of scheduling (`struct task_struct`). Both processes and threads are tasks. |
+| PID, TID, TGID | Every task has an id (TID). Threads of one process share a thread-group id (TGID), which user space calls the PID. |
+| `clone()` / `clone3()` | The system call that creates a task; its flags (`CLONE_VM`, `CLONE_FILES`, `CLONE_THREAD`, ...) say what is shared. |
+| Copy-on-write (COW) | After `fork()`, parent and child share physical pages read-only; the first write to a page copies it. |
+| Context switch | The kernel saving one task's registers and loading another's; switching between processes also switches the page tables. |
+| Preemptive / cooperative | Preemptive: the scheduler can stop a task at any time (kernel threads, goroutines since Go 1.14, Erlang). Cooperative: a task runs until it yields (virtual threads in practice, coroutines, event loop callbacks). |
+| 1:1, M:N | 1:1: every language thread is one OS thread (Java platform threads, pthreads). M:N: M user threads multiplexed on N OS threads (virtual threads, goroutines, Erlang processes). |
+| Carrier thread | The OS thread that a Java virtual thread is currently running on. |
+| Mount / unmount | Putting a virtual thread's stack onto a carrier, or taking it off when it blocks. |
+| Pinning | A virtual thread that cannot unmount while blocked, so it holds its carrier hostage. |
+| Run queue | The tasks ready to run on a CPU. Load average and pressure stall information (PSI) measure it. |
+| `futex` | "Fast user-space mutex": locks are taken in user space, and the kernel is only called to sleep or wake when there is contention. |
+| GIL | CPython's global interpreter lock: only one thread runs Python bytecode at a time. |
+
+<UsedBy items={[
+  { name: 'Tomcat', topic: 'tomcat', how: 'A pool of 200 platform threads by default, one per in-flight request; virtual threads with useVirtualThreads="true" on Java 21+.' },
+  { name: 'Nginx', topic: 'nginx', how: 'One process per core, each running an event loop: processes for isolation, a loop for concurrency.' },
+  { name: 'Redis', topic: 'redis', how: 'One main thread runs every command; fork() creates a child process for snapshots (BGSAVE).' },
+  { name: 'RabbitMQ', topic: 'rabbitmq', how: 'Erlang processes: one per queue, connection and channel, scheduled by the BEAM VM.' },
+  { name: 'Event loop', topic: 'event-loop', how: 'The other answer to "who waits": no thread waits at all, one thread polls for readiness.' },
+  { name: 'PostgreSQL', how: 'One process per client connection, forked by the postmaster.' },
+]} />
+
+## How it works, step by step <Level of="intermediate" />
+
+Three ways to get a second unit of work, followed from the system call down. Use the depth tabs on each step.
+
+<DiagramTabs tabs={[
+  {
+    label: 'A new process: fork, then exec',
+    content: (
+      <StepDiagram
+        title="fork() + exec(): how a shell, PostgreSQL or Apache prefork gets a new process"
+        levelLabels={{ protocol: 'API' }}
+        actors={['Parent', 'Kernel', 'Child', 'Memory']}
+        steps={[
+          { from: 'Parent', to: 'Kernel', label: 'fork() = clone(SIGCHLD)', levels: { overview: <p>The parent asks for a copy of itself. Nothing is shared except what is explicitly inherited.</p>, protocol: <p>glibc's <code>fork()</code> calls <code>clone()</code> with only <code>SIGCHLD</code> plus TID bookkeeping flags; our strace shows <code>clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD)</code>.</p>, os: <p><code>kernel_clone()</code> → <code>copy_process()</code>: a new <code>task_struct</code>, a new PID, a copy of the file descriptor table, signal handlers and credentials, and <code>dup_mm()</code> for the address space.</p> } },
+          { from: 'Kernel', to: 'Memory', label: 'copy page tables, mark pages read-only', levels: { overview: <p>Memory is not copied. Both processes point at the same physical pages, marked read-only.</p>, os: <p><code>dup_mmap()</code> walks every mapping and copies the <strong>page table entries</strong>. That is proportional to the parent's memory: we measured <strong>50 µs</strong> for a 2 MB parent and <strong>14 ms</strong> for a 1 GB parent.</p>, hardware: <p>The parent's TLB entries for writable pages must be flushed because they are now read-only; with many CPUs this means TLB shootdown interrupts.</p> } },
+          { from: 'Kernel', to: 'Child', label: 'child runs: fork() returns 0', levels: { overview: <p>The child starts as an exact copy. It returns 0; the parent gets the child's PID.</p>, os: <p>The child is put on a run queue by <code>wake_up_new_task()</code>, often on another CPU.</p> } },
+          { from: 'Child', to: 'Memory', label: 'first write to a page → page fault → copy 4 KB', levels: { overview: <p>Copy-on-write: whoever writes first gets a private copy of that page.</p>, os: <p>The fault handler (<code>do_wp_page</code>) allocates a page, copies 4 KB and updates the PTE. A program that writes everywhere after fork (a garbage collector, reference counts) turns COW into a full copy, as Instagram found with Python.</p> } },
+          { from: 'Child', to: 'Kernel', label: 'execve("/bin/true") replaces the image', levels: { overview: <p>Most children immediately load another program, throwing away the copied address space.</p>, os: <p><code>execve</code> releases the mm, maps the new ELF, the dynamic loader and libc. <code>posix_spawn()</code> uses <code>clone(CLONE_VM|CLONE_VFORK)</code> to skip the page-table copy entirely; we measured about <strong>640 µs</strong> for spawn+exec+exit of <code>/bin/true</code>, almost all of it in exec and dynamic linking.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: 'A new thread: pthread_create',
+    content: (
+      <StepDiagram
+        title="pthread_create(): a task that shares everything"
+        levelLabels={{ protocol: 'API' }}
+        actors={['Thread 1', 'glibc', 'Kernel', 'Thread 2']}
+        steps={[
+          { from: 'Thread 1', to: 'glibc', label: 'pthread_create(fn)', levels: { overview: <p>Ask for a new thread running <code>fn</code> in the same process.</p> } },
+          { from: 'glibc', to: 'Kernel', label: 'mmap 8 MB stack + guard page', levels: { overview: <p>glibc reserves a stack: 8 MB of virtual memory (from <code>ulimit -s</code>) plus a guard page. Only touched pages use RAM.</p>, os: <p>glibc caches freed stacks, so a create/join loop usually reuses one. The thread descriptor and TLS live at the top of that stack.</p> } },
+          { from: 'glibc', to: 'Kernel', label: 'clone3(CLONE_VM|CLONE_FILES|CLONE_THREAD|...)', levels: { overview: <p>One system call creates the task that shares the address space, file table, signal handlers and thread group.</p>, protocol: <p>Our strace: <code>clone3(flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, stack_size=0x7fff80)</code>.</p>, os: <p><code>copy_process()</code> again, but with <code>CLONE_VM</code> the mm is just reference-counted, no page tables are copied. The kernel allocates a 16 KB kernel stack (vmalloc'd, with guard pages) and a <code>task_struct</code> plus related objects from slab caches (we measured about 7 KB of slab per thread).</p> } },
+          { from: 'Kernel', to: 'Thread 2', label: 'scheduled like any other task', levels: { overview: <p>The new thread is an independent task to the scheduler: it can run on another core immediately.</p>, os: <p>Create+join measured <strong>8 µs</strong> in C. A Java platform thread took <strong>70 to 90 µs</strong>, because the JVM also sets up its own thread object, stack guard zones, TLAB and JVMTI/JFR state.</p> } },
+          { from: 'Thread 2', to: 'Thread 1', label: 'exit → futex wake → join returns', levels: { overview: <p><code>pthread_join</code> sleeps until the thread exits.</p>, os: <p><code>CLONE_CHILD_CLEARTID</code> makes the kernel write 0 to the TID word and do a <code>futex</code> wake when the thread exits; <code>pthread_join</code> is a <code>futex</code> wait on that word.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: 'A virtual thread blocks on a socket',
+    content: (
+      <StepDiagram
+        title="Java virtual thread: unmount on block, remount on ready"
+        levelLabels={{ protocol: 'API' }}
+        actors={['Virtual thread', 'Carrier (OS thread)', 'Poller (epoll)', 'ForkJoinPool']}
+        steps={[
+          { from: 'ForkJoinPool', to: 'Carrier (OS thread)', label: 'mount: run the continuation', levels: { overview: <p>The scheduler (a ForkJoinPool with one carrier per core by default) picks a runnable virtual thread and runs it on a carrier.</p>, os: <p>Mounting copies the top frames of the virtual thread's stack from heap "stack chunk" objects back onto the carrier's native stack, lazily, as it returns into them.</p> } },
+          { from: 'Virtual thread', to: 'Poller (epoll)', label: 'socket read would block (EAGAIN)', levels: { overview: <p>The code calls a normal blocking <code>InputStream.read()</code>. Underneath, the JDK made the socket non-blocking.</p>, protocol: <p><code>NioSocketImpl</code> sees <code>EAGAIN</code>, registers the fd with a poller thread's epoll set (<code>EPOLLONESHOT</code>) and parks the virtual thread.</p> } },
+          { from: 'Virtual thread', to: 'Carrier (OS thread)', label: 'park → unmount (yield the continuation)', levels: { overview: <p>The virtual thread steps off. Its stack frames are copied to the heap; the carrier is free to run another virtual thread at once.</p>, os: <p>No system call and no kernel context switch: this is a function return in the JVM. We measured about <strong>1 µs</strong> for a virtual-to-virtual hand-off round trip on JDK 25, against <strong>4 to 10 µs</strong> between platform threads.</p> } },
+          { from: 'Poller (epoll)', to: 'ForkJoinPool', label: 'fd ready → unpark → submit', levels: { overview: <p>When data arrives, the poller's <code>epoll_wait</code> returns and the poller unparks the virtual thread, which goes back on the scheduler's queue.</p>, os: <p>This is the <a href="../event-loop/">event loop</a> again, hidden inside the JDK: virtual threads are blocking code on top of epoll.</p> } },
+          { from: 'ForkJoinPool', to: 'Virtual thread', label: 'remount on any free carrier, read() returns', levels: { overview: <p>The virtual thread resumes, maybe on a different carrier, and <code>read()</code> returns the data as if it had simply blocked.</p>, hardware: <p>Its stack was on the heap, so resuming on another core costs cache misses for those frames, a few hundred bytes to a few KB, not a full 8 MB stack.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+## Internals: kernel and hardware <Level of="expert" />
+
+### One structure for everything: the task
+
+Linux does not have separate "process" and "thread" objects. `fork()`, `vfork()`, `pthread_create()`, and even container runtimes creating a new PID namespace all end in `kernel_clone()`, which builds a `task_struct`. What differs is which parts of the parent are **shared by pointer** and which are **copied**:
+
+| `clone` flag | Shares | `fork()` | `vfork()` / `posix_spawn` | `pthread_create` |
+|---|---|---|---|---|
+| `CLONE_VM` | Address space (`mm_struct`, page tables) | copied (COW) | shared, parent suspended until exec or exit | shared |
+| `CLONE_FILES` | File descriptor table | copied | copied | shared |
+| `CLONE_FS` | Current directory, umask | copied | copied | shared |
+| `CLONE_SIGHAND` | Signal handlers | copied | copied | shared |
+| `CLONE_THREAD` | Thread group (same PID, signals to the group) | no | no | yes |
+| `CLONE_SETTLS` | New thread-local storage pointer (`FS` register on x86-64) | no | no | yes |
+
+You can see it in `/proc`: every thread is a directory under `/proc/PID/task/TID`, and `ps -eLf` lists one line per task. The kernel schedules tasks, never processes.
+
+### What a context switch does
+
+When a task blocks (a `read()` with no data, a `futex` wait) or its time slice ends, the scheduler runs `__schedule()` → `context_switch()`:
+
+1. **Switch the address space** (`switch_mm_irqs_off`), only if the next task belongs to a different process: write the new page-table root to `CR3`. With PCID (our CPU has it) the TLB entries of the old process are tagged, not flushed.
+2. **Switch registers and stack** (`switch_to`): save the callee-saved registers and stack pointer of the old task, load the new ones, and the `FS` base for thread-local storage.
+3. **FPU and vector state** is saved and restored with `XSAVE`/`XRSTOR`, up to a few KB with AVX-512.
+4. Return into the new task, which continues wherever it last called `schedule()`.
+
+<CostBars unit="ns, measured on Linux 6.18, Xeon 2.30 GHz VM (ctxswitch.c, goroutines, Java)" rows={[
+  { label: 'goroutine hand-off (unbuffered channel), per round trip', value: 302, tone: 'good', note: 'Go 1.24, 2 switches, no kernel' },
+  { label: 'Java virtual thread hand-off (SynchronousQueue), per round trip', value: 982, tone: 'good', note: 'JDK 25, no kernel switch' },
+  { label: 'OS thread switch, same CPU', value: 527, tone: 'warn', note: '1,597 ns per pipe round trip, minus the pipe work' },
+  { label: 'process switch, same CPU', value: 616, tone: 'warn', note: 'adds the CR3 / address-space switch' },
+  { label: 'Java platform thread hand-off, per round trip', value: 3710, tone: 'warn', note: 'JDK 25; 4,370 to 10,583 ns across runs' },
+  { label: 'wake a thread on another, idle CPU, per round trip', value: 22451, tone: 'bad', note: 'idle vCPU must be woken by the hypervisor' },
+]} />
+
+Two things these numbers say:
+
+- **The direct cost of a switch is small** (about half a microsecond). The **indirect** cost is larger and does not show in a ping-pong test: the new task finds the L1 and L2 caches and TLB full of someone else's data. That is why 10,000 busy threads are slow even though 10,000 switches per second are cheap.
+- **Waking an idle CPU is expensive**, especially in a VM. The sleeping vCPU is halted; waking it needs an inter-processor interrupt that the hypervisor must deliver, which took about **11 µs each way** on our VM. On bare metal it is a few microseconds, plus the CPU's exit latency from deep idle states. User-space schedulers (Go, Java's ForkJoinPool) spin briefly before sleeping to avoid this.
+
+### The scheduler
+
+Since **Linux 6.6** the default scheduler for normal tasks is **EEVDF** (Earliest Eligible Virtual Deadline First), replacing CFS (2007). Each CPU has its own run queue; a task's "virtual runtime" grows as it runs, and the scheduler picks the eligible task with the earliest virtual deadline. The base time slice is 0.75 ms, scaled by the number of CPUs. Periodic **load balancing** moves tasks between CPUs. Since 6.12, `sched_ext` lets you load a whole scheduling policy as an eBPF program (developed with engineers from Meta and Google, who use it to try policies on their own workloads; it was not enabled in our VM's kernel).
+
+The kernel only sees OS threads. When a Java virtual thread or a goroutine "blocks", the kernel sees nothing: the runtime simply runs something else on the same OS thread.
+
+### Memory per unit, and the limits you hit first
+
+<CostBars unit="KB of real memory per idle unit (measured)" rows={[
+  { label: 'Java virtual thread (blocked on a latch)', value: 0.91, tone: 'good', note: 'JDK 25, 1,000,000 threads, on the Java heap' },
+  { label: 'goroutine (blocked on a channel)', value: 3.07, tone: 'good', note: 'Go 1.24, 100,000 goroutines, stack in use' },
+  { label: 'C pthread, 64 KB stack', value: 31.8, tone: 'warn', note: '8.3 RSS + 16.0 kernel stack + 7.3 slab + 0.1 page tables' },
+  { label: 'C pthread, default 8 MB stack', value: 35.8, tone: 'warn', note: 'same, plus 4 KB of page tables; 8 MB virtual each' },
+  { label: 'Java platform thread', value: 39, tone: 'warn', note: '23 KB RSS (JDK 25) + about 16 KB kernel stack not in RSS' },
+]} />
+
+Most of an idle OS thread's cost is **in the kernel**: a 16 KB kernel stack and its scheduler structures, which no `-Xss` setting can shrink. The user stack is mostly virtual: 10,000 threads reserved 80 GB of address space but touched only 8 KB each.
+
+| Limit | Our VM | What it caps |
+|---|---|---|
+| `kernel.pid_max` | 32,768 | **Every task needs an id**, so this is also the total number of threads on the machine. We hit it at 31,268 threads. Modern distributions with systemd often raise it to 4,194,304. |
+| `kernel.threads-max` | 128,516 | Tasks system-wide, derived from RAM. |
+| `ulimit -u` (`RLIMIT_NPROC`) | 64,258 | Tasks per user. |
+| `vm.max_map_count` | 65,530 | Memory mappings per process; each thread stack uses one or two (stack and guard). Elasticsearch asks for 262,144. |
+| cgroup `pids.max` | per container | Kubernetes `podPidsLimit`. Java's "unable to create native thread" in a container usually means this. |
+
+### `futex`: why locks are cheap until they are not
+
+A pthread mutex, a Java `ReentrantLock` on a platform thread, and a Go mutex all start as an atomic compare-and-swap on a word in user memory. Only when the lock is **contended** does the loser call `futex(FUTEX_WAIT)` to sleep in the kernel, and the owner calls `futex(FUTEX_WAKE)` on unlock. Uncontended lock and unlock costs tens of nanoseconds; a contended hand-off is a sleep, a wake-up and a context switch: microseconds. Our thread pool's `pthread_cond_wait` and `pthread_join` are both futex waits underneath.
+
+### See it yourself
+
+The clone flags, from [`clones.c`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/concurrency-models) under `strace -f` (full output in `trace/clones-strace.txt`):
+
+```
+clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, ...) = 29581      # fork(): nothing shared
+clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|
+        CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, ..., stack_size=0x7fff80, ...}) = 29582         # pthread_create: 8 MB stack
+[pid 29582] exit(0)                                                                               # a thread exits with exit(), not exit_group()
+vfork() = 29583                                                                                   # parent sleeps until the child exits or execs
+```
+
+Other things to try on any Linux machine:
+
+```sh
+ps -eLf | awk '{print $2}' | sort | uniq -c | sort -rn | head    # threads per process
+ls /proc/$(pidof java)/task | wc -l                               # OS threads in a JVM
+grep ctxt /proc/$(pidof java)/status                              # voluntary (blocked) vs nonvoluntary (preempted) switches
+pidstat -w -t 1                                                    # context switches per thread per second (sysstat)
+cat /proc/pressure/cpu                                             # how long runnable tasks waited for a CPU (PSI)
+cat /sys/fs/cgroup/cpu.stat                                        # nr_throttled, throttled_usec inside a container
+```
+
+## Build it yourself <Level of="intermediate" />
+
+The same job, "serve many clients that mostly wait", in four models. All code is in [`scripts/experiments/concurrency-models`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/concurrency-models).
+
+### Step 1: a prefork server (processes)
+
+The parent opens the listening socket and forks N workers. Each child inherits the same socket, so they all `accept()` from one queue, and each serves one client at a time with plain blocking calls ([`prefork.c`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/concurrency-models)):
+
+```c
+static void worker(int lfd) {
+  char buf[4096];
+  for (;;) {
+    int c = accept(lfd, NULL, NULL);            /* all workers block here; the kernel wakes one */
+    ssize_t n;
+    while ((n = read(c, buf, sizeof buf)) > 0)  /* this worker serves only this client until it leaves */
+      if (write(c, buf, n) != n) break;
+    close(c);
+  }
+}
+/* main: socket, bind, listen, then: */
+for (int i = 0; i < n; i++)
+  if (fork() == 0) { worker(lfd); _exit(0); }
+for (;;) { wait(NULL); if (fork() == 0) { worker(lfd); _exit(0); } }   /* restart crashed workers */
+```
+
+This is what Apache prefork, Gunicorn's sync workers and PostgreSQL do. It is simple and robust: a crash kills one worker, and the parent starts another. Its weakness is plain once you count:
+
+```
+$ python3 starve.py 9500 50      # prefork, 4 workers
+port 9500: 4 of 50 connections answered within 2 s
+$ python3 starve.py 9501 50      # thread per connection
+port 9501: 50 of 50 connections answered within 2 s
+$ python3 starve.py 9502 50      # one epoll loop
+port 9502: 50 of 50 connections answered within 2 s
+```
+
+**N workers serve N clients, full stop.** The other 46 connections sit in the accept queue. That is why prefork servers put a buffering proxy (Nginx) in front, and why PostgreSQL needs a connection pooler (PgBouncer).
+
+### Step 2: a thread pool with a bounded queue
+
+Threads are cheaper than processes and share memory, so a pool of worker threads can take tasks from one queue. The whole pool is a mutex, two condition variables and a ring buffer ([`pool.c`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/concurrency-models)):
+
+```c
+static void submit(void (*fn)(void *), void *arg) {
+  pthread_mutex_lock(&mu);
+  while (count == QCAP) pthread_cond_wait(&not_full, &mu);   /* backpressure: the caller waits */
+  q[tail] = (task_t){fn, arg}; tail = (tail + 1) % QCAP; count++;
+  pthread_cond_signal(&not_empty);                             /* wake one idle worker (a futex wake) */
+  pthread_mutex_unlock(&mu);
+}
+
+static void *worker(void *x) {
+  for (;;) {
+    pthread_mutex_lock(&mu);
+    while (count == 0 && !shutting_down) pthread_cond_wait(&not_empty, &mu);  /* sleeps in futex_wait */
+    if (count == 0 && shutting_down) { pthread_mutex_unlock(&mu); return x; }
+    task_t t = q[head]; head = (head + 1) % QCAP; count--;
+    pthread_cond_signal(&not_full);
+    pthread_mutex_unlock(&mu);
+    t.fn(t.arg);                                               /* run outside the lock */
+  }
+}
+```
+
+The bugs this shape prevents: `while`, not `if`, around `pthread_cond_wait` (wakeups can be spurious, and another worker may take the task first); running the task **outside** the lock (otherwise the pool runs one task at a time); a **bounded** queue (an unbounded one hides overload until memory runs out). Java's `ThreadPoolExecutor` is the same design with more policies.
+
+Now give it 10,000 tasks that each wait 100 ms, like a database call:
+
+```
+pool of   200 threads, 10000 tasks x 100 ms wait:    5017 ms =   1993 tasks/s (Little's law limit 2000/s)
+pool of  2000 threads, 10000 tasks x 100 ms wait:     571 ms =  17516 tasks/s (Little's law limit 20000/s)
+pool of 10000 threads, 10000 tasks x 100 ms wait:     438 ms =  22814 tasks/s (Little's law limit 100000/s)
+```
+
+Throughput is capped at **threads ÷ wait time** (Little's law). To go faster you need more threads, and at 10,000 threads the cost of creating them (and later, their memory and the `pid_max` limit) takes over.
+
+### Step 3: goroutines (M:N in the runtime)
+
+Go hides the pool: you start a goroutine per task, and the runtime multiplexes them over `GOMAXPROCS` OS threads ([`go/main.go`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/concurrency-models/go)):
+
+```go
+var wg sync.WaitGroup
+for i := 0; i < 100_000; i++ {
+    wg.Add(1)
+    go func() { <-block; wg.Done() }()   // blocks in the Go scheduler, not in the kernel
+}
+```
+
+100,000 blocked goroutines used about **3 KB of stack each** and only **3 OS threads**. A network read in a goroutine registers the socket with the runtime's epoll-based netpoller and parks; the OS thread runs other goroutines.
+
+### Step 4: Java virtual threads and structured concurrency
+
+The same 10,000 waiting tasks in Java, one virtual thread per task ([`Threads.java`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/concurrency-models/java)):
+
+```java
+try (var ex = Executors.newVirtualThreadPerTaskExecutor()) {
+    for (int i = 0; i < 10_000; i++)
+        ex.submit(() -> { Thread.sleep(100); return null; });
+}   // close() waits for all tasks
+```
+
+When one request needs several things at once, structured concurrency (final in JDK 28, preview from 21 to 27) keeps the subtasks inside a block: if one fails, the others are cancelled, and none can outlive the block:
+
+```java
+// JDK 28 API (in JDK 25 to 27 it needs --enable-preview, and join() threw FailedException)
+Response handle(String userId) throws ExecutionException, InterruptedException {
+    try (var scope = StructuredTaskScope.open()) {         // default joiner: all must succeed
+        Subtask<User>  user  = scope.fork(() -> findUser(userId));
+        Subtask<Order> order = scope.fork(() -> fetchOrder(userId));
+        scope.join();                                      // throws if either failed; the other is interrupted
+        return new Response(user.get(), order.get());
+    }                                                      // close(): no subtask survives this line
+}
+```
+
+### Step 5: measure it
+
+<CostBars unit="ms to finish 10,000 tasks that each wait 100 ms" rows={[
+  { label: 'C thread pool, 200 threads', value: 5017, tone: 'bad', note: 'Little limit: 2,000 tasks/s' },
+  { label: 'Java fixed pool, 200 platform threads', value: 5041, tone: 'bad', note: 'JDK 25' },
+  { label: 'C thread pool, 2,000 threads', value: 571, tone: 'warn' },
+  { label: 'C, 10,000 threads (one per task)', value: 438, tone: 'warn', note: 'thread creation dominates' },
+  { label: 'Java virtual threads, one per task', value: 142, tone: 'good', note: 'JDK 25; 178 ms on JDK 21' },
+]} />
+
+<CostBars unit="µs to start one unit and wait for it to finish" rows={[
+  { label: 'posix_spawn + exec /bin/true', value: 642, tone: 'bad', note: 'mostly exec and dynamic linking' },
+  { label: 'fork + exit, 1 GB parent', value: 14096, tone: 'bad', note: 'page tables for 262,144 pages' },
+  { label: 'fork + exit, 2 MB parent', value: 50.5, tone: 'warn' },
+  { label: 'Java platform thread start + join', value: 92.8, tone: 'warn', note: 'JDK 25; 68.7 on JDK 21' },
+  { label: 'vfork + exit', value: 9.3, tone: 'good', note: 'no page-table copy' },
+  { label: 'pthread_create + join', value: 7.7, tone: 'good' },
+  { label: 'Java virtual thread start + join, from a virtual thread', value: 4.6, tone: 'good', note: 'JDK 25; start alone: 0.44 µs' },
+  { label: 'goroutine create + run + exit', value: 0.81, tone: 'good' },
+]} />
+
+All measured on Linux 6.18.44, 4 vCPU Xeon 2.30 GHz VM, with [`run.sh`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/concurrency-models) (raw output in `results.txt`). Java platform-thread numbers varied by ±30% between runs; the others by under 10%.
+
+### Rules to keep
+
+- **Size by Little's law**: concurrent units needed = arrival rate × time each spends in the system. For CPU-bound work, about one thread per core; for waiting, far more.
+- **Bound everything**: queue length, pool size, connections. An unbounded queue turns overload into an out-of-memory crash.
+- **Pool expensive things, not cheap ones**: pool processes and platform threads; never pool virtual threads or goroutines. Limit concurrency with a semaphore instead.
+- **Share less**: every shared mutable object needs a lock, and contended locks cost microseconds. Prefer passing messages or ownership.
+- **Make cancellation possible**: interruptible waits, timeouts on every remote call, and structured scopes so nothing outlives the request.
+
+### When to use a library instead
+
+Do not write your own pool for production: use `java.util.concurrent` executors (or virtual threads), Go's runtime, Tokio or Rayon in Rust, `concurrent.futures` or Gunicorn in Python, and libuv's pool in Node.js. Write the small versions above once to know what they do.
+
+## In Java <Level of="expert" />
+
+### What changed, release by release
+
+| JDK | Date | Change | What it means for you |
+|---|---|---|---|
+| 1.0 to 1.2 | 1996 to 1998 | Green threads on Solaris and Linux | Historical: all Java threads on one OS thread, no multicore. |
+| 1.3 to 20 | 2000 to 2023 | `java.lang.Thread` = one OS thread (1:1) | Every thread costs a kernel task, a stack (default `-Xss` 1 MB on Linux x64, mostly virtual) and about 40 KB of real memory. |
+| 5 | 2004 | `java.util.concurrent`: executors, locks, atomics, concurrent collections (JSR 166) | The thread pool becomes the standard way to bound threads. |
+| 7, 8 | 2011, 2014 | Fork/Join framework, `CompletableFuture`, parallel streams | Asynchronous composition, the basis of reactive frameworks. |
+| 19, 20 | 2022, 2023 | Virtual threads in preview (JEP 425, 436) | |
+| **21 LTS** | Sept 2023 | **Virtual threads final** (JEP 444); structured concurrency and scoped values in preview | `Thread.ofVirtual()`, `Executors.newVirtualThreadPerTaskExecutor()`. Pinned by `synchronized`. |
+| **24** | March 2025 | **`synchronized` no longer pins** (JEP 491) | Blocking inside `synchronized` and `Object.wait()` now unmounts. `jdk.tracePinnedThreads` removed; use the JFR event `jdk.VirtualThreadPinned`. |
+| **25 LTS** | Sept 2025 | **Scoped Values final** (JEP 506); structured concurrency 5th preview with the new `StructuredTaskScope.open()` API (JEP 505) | Replace `ThreadLocal` for request context. Most teams on 21 move here. |
+| 26 | March 2026 | **`Thread.stop` removed** (it threw `UnsupportedOperationException` since 20); structured concurrency 6th preview (JEP 525) | Code that still calls `stop()` no longer compiles. |
+| 27 | Sept 2026 | Structured concurrency 7th preview (JEP 533); G1 the default collector in all environments (JEP 523) | |
+| **28** | March 2027 (planned; in rampdown since Dec 3, 2026) | **Structured concurrency final** (JEP 543) | No `--enable-preview`; `join()` throws `ExecutionException`. Next LTS after 25 is 29 (Sept 2027). |
+
+### Platform threads vs virtual threads, inside the JVM
+
+A **platform thread** is a thin wrapper around an OS thread created with `pthread_create`. A **virtual thread** is a `java.lang.VirtualThread` object holding a `Continuation`: a heap object that can capture the thread's stack frames and later resume them. The default scheduler is a dedicated `ForkJoinPool` in FIFO mode:
+
+| Property | Default | Notes |
+|---|---|---|
+| Carrier threads (`jdk.virtualThreadScheduler.parallelism`) | number of CPUs (container-aware) | One OS thread per core runs all virtual threads. |
+| Maximum carriers (`jdk.virtualThreadScheduler.maxPoolSize`) | 256 | Extra carriers are added temporarily to compensate when a carrier is pinned or blocked in the OS (file I/O, `Object.wait()` before 24). |
+| Stack of a virtual thread | grows on the heap as "stack chunk" objects | Only frames actually in use; collected by the GC like any object. |
+| Time slicing | none | A virtual thread runs until it blocks. A CPU-bound loop keeps its carrier; there is no preemption. |
+| `ThreadLocal` | supported, one copy per virtual thread | With a million threads, a 1 KB thread-local cache becomes 1 GB. |
+
+Our measurements, JDK 21.0.13 and 25.0.5 on the same VM:
+
+| | JDK 21 | JDK 25 |
+|---|---|---|
+| Platform thread start + join | 68.7 µs | 92.8 µs (both vary ±30%) |
+| Virtual thread start + join (from a virtual thread) | 7.5 µs | 4.6 µs |
+| Start 1,000,000 virtual threads | 330 ns each | 440 ns each |
+| 1,000,000 blocked virtual threads | 995 MB RSS, 0.73 KB heap each, **3 OS threads added** | 908 MB RSS, 0.72 KB heap each, 4 OS threads added |
+| 10,000 blocked platform threads | 254 MB RSS (25 KB each) + kernel stacks, 10,000 OS threads | 231 MB RSS (23 KB each) |
+| Virtual-to-virtual hand-off (SynchronousQueue) | 14 µs | **1.0 µs** |
+
+The hand-off got about **14 times faster** between 21 and 25 in our test. We did not isolate the cause; `SynchronousQueue` and the virtual thread scheduler both changed in between, so measure on the JDK you run.
+
+### Pinning: the big change in JDK 24
+
+A virtual thread can only unmount if its stack frames can be copied off the carrier. Before JDK 24, a frame holding a **monitor** (`synchronized`) could not, because HotSpot recorded monitor ownership by the OS thread. So a virtual thread that blocked inside `synchronized` **pinned its carrier**: the carrier blocked too. With only one carrier per core, a few pinned threads stall everything.
+
+We started 400 virtual threads, each sleeping 50 ms while holding a lock, on 4 carriers ([`Threads.java pin`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/concurrency-models/java)):
+
+<CostBars unit="ms for 400 virtual threads to each sleep 50 ms inside a lock, 4 carriers" rows={[
+  { label: 'JDK 21, synchronized', value: 5026, tone: 'bad', note: 'pinned: 400 × 50 ms / 4 carriers = 5,000 ms' },
+  { label: 'JDK 21, ReentrantLock', value: 61, tone: 'good', note: 'j.u.c locks never pinned' },
+  { label: 'JDK 25, synchronized', value: 61, tone: 'good', note: 'JEP 491: monitors owned by the virtual thread' },
+  { label: 'JDK 25, ReentrantLock', value: 61, tone: 'good' },
+]} />
+
+JFR confirms it: the same run recorded **400 `jdk.VirtualThreadPinned` events on JDK 21 and 0 on JDK 25** (`trace/jfr-pinned-events.txt`). On JDK 21, `-Djdk.tracePinnedThreads=short` printed:
+
+```
+VirtualThread[#24]/runnable@ForkJoinPool-1-worker-2 reason:MONITOR
+    Threads.lambda$pin$9(Threads.java:120) <== monitors:1
+```
+
+**What still pins on JDK 24 and later:** a native frame on the stack (a JNI call, or a callback from native code into Java, as in some database drivers and `Foreign Function` upcalls), and waiting inside a class initializer. File I/O does not pin but does block the carrier in the OS; the scheduler compensates by adding a temporary carrier.
+
+### Scoped values and structured concurrency together
+
+`ThreadLocal` has three problems with millions of threads: every thread gets its own mutable copy, values leak if `remove()` is forgotten, and child threads copy them (`InheritableThreadLocal`). A **`ScopedValue`** (final in JDK 25) is immutable, bound for the duration of a call, and automatically visible to subtasks forked inside a `StructuredTaskScope`. Our demo on JDK 25 ([`Structured.java`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/concurrency-models/java), `--enable-preview` for the scope):
+
+```
+  findUser sees request req-1 on VirtualThread[#27]/runnable@ForkJoinPool-1-worker-1
+ok:     User[name=u-7] Order[id=42] in 162 ms
+failed: FailedException (order service down) after 22 ms; findUser was cancelled, not awaited
+```
+
+Both subtasks ran in parallel (162 ms, not 250), the forked thread saw the caller's scoped value, and when the order call failed after 20 ms the scope interrupted the user lookup and returned at once instead of waiting 100 ms for it.
+
+### Flags and tools
+
+| Flag or tool | Use |
+|---|---|
+| `-Xss` / `-XX:ThreadStackSize` | Platform thread stack size (virtual threads ignore it). Lowering it saves virtual memory, not much RSS. |
+| `-XX:ActiveProcessorCount=N` | Override the CPU count the JVM sees (sizes GC threads, `ForkJoinPool.commonPool`, carriers). |
+| `-Djdk.virtualThreadScheduler.parallelism=N` | Number of carrier threads. |
+| `-XX:NativeMemoryTracking=summary` + `jcmd PID VM.native_memory` | Memory used by thread stacks (the "Thread" category). |
+| `jcmd PID Thread.dump_to_file -format=json file.json` | Thread dump that includes virtual threads (classic `jstack` shows only platform threads). |
+| JFR `jdk.VirtualThreadPinned`, `jdk.VirtualThreadSubmitFailed` | Find pinning and scheduler overload in production. |
+
+### Limits compared with Go and native threads
+
+- **No preemption**: a virtual thread doing a long computation holds its carrier; Go preempts goroutines asynchronously (since Go 1.14). Keep CPU-heavy work on a bounded platform-thread pool.
+- **Native code** still pins; so do libraries that block in JNI.
+- **Heap, not stack**: virtual thread stacks are GC-managed objects, so deep stacks across millions of threads add GC work.
+- **Same Java memory model**: virtual threads do not make data races safe. Locks, `volatile` and concurrent collections work exactly as before.
+
+## Advanced deep dives <Level of="expert" />
+
+<DeepDive title="Why does fork() of a big process stall it?" question="Redis forks a child to write a snapshot. With a large dataset the main thread freezes for tens of milliseconds, sometimes seconds. Memory is copy-on-write, so what is being copied?">
+
+Copy-on-write copies **pages lazily**, but the **page tables** that map them must be copied **eagerly**, inside `fork()`, while the parent waits. On x86-64 every 4 KB page needs an 8-byte entry, so 1 GB of resident memory means 262,144 entries (2 MB of page tables), and a 24 GB Redis instance needs 48 MB copied before `fork()` returns, as the Redis documentation calculates.
+
+<DiagramTabs tabs={[
+  {
+    label: 'fork() of a 1 GB process',
+    content: (
+      <StepDiagram
+        title="Where the 14 ms go"
+        actors={['Parent', 'Kernel', 'Page tables', 'Child']}
+        steps={[
+          { from: 'Parent', to: 'Kernel', label: 'fork()', levels: { overview: <p>The parent (Redis's main thread) calls <code>fork()</code> and stops serving clients until it returns.</p> } },
+          { from: 'Kernel', to: 'Page tables', label: 'copy 262,144 PTEs, write-protect them', levels: { overview: <p>Every page-table entry is copied and both copies are marked read-only. We measured <strong>14.1 ms</strong> for 1 GB on our VM; the Redis docs report 9 to 13 ms per GB on physical machines and up to 239 ms per GB on old Xen instances.</p>, hardware: <p>The parent's TLB must forget its writable mappings, so after <code>fork()</code> the parent takes TLB misses and page faults on its next writes.</p> } },
+          { from: 'Kernel', to: 'Child', label: 'child writes the snapshot', levels: { overview: <p>The child reads the frozen data and writes it to disk. The parent continues.</p> } },
+          { from: 'Parent', to: 'Page tables', label: 'every write → fault → copy 4 KB', levels: { overview: <p>While the child runs, each page the parent modifies is copied. A write-heavy Redis can double its memory during a snapshot.</p>, os: <p>With transparent huge pages, one write copies 2 MB instead of 4 KB, which is why Redis warns you to disable THP.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: 'The alternatives',
+    content: (
+      <StepDiagram
+        title="Ways around the page-table copy"
+        actors={['Program', 'Kernel', 'New program', 'Data']}
+        steps={[
+          { from: 'Program', to: 'Kernel', label: 'vfork / posix_spawn', levels: { overview: <p>To start another program, share the address space until <code>exec</code>: no page tables are copied. We measured <strong>9.3 µs</strong> regardless of parent size, against 14 ms for <code>fork()</code>. Current JDKs start child processes with <code>posix_spawn</code> on Linux by default (older ones used <code>vfork</code>; see <code>jdk.lang.Process.launchMechanism</code>).</p> } },
+          { from: 'Kernel', to: 'New program', label: 'exec loads a fresh image', levels: { overview: <p>The cost moves to <code>exec</code> and dynamic linking: about 640 µs for <code>/bin/true</code>.</p> } },
+          { from: 'Program', to: 'Data', label: 'or: no fork at all', levels: { overview: <p>To snapshot data, iterate it from a thread instead of forking. Valkey 9.2 added forkless snapshots for this reason; databases with their own storage engine never fork.</p> } },
+          { from: 'Program', to: 'Kernel', label: 'or: huge pages for the heap', levels: { overview: <p>With 2 MB pages there are 512 times fewer entries to copy, but every copy-on-write fault then copies 2 MB. A trade, not a fix.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+<CostBars unit="ms for fork(), by parent size and platform" rows={[
+  { label: 'our VM, 2 MB parent', value: 0.05, tone: 'good' },
+  { label: 'our VM, 1 GB parent', value: 14.1, tone: 'warn', note: 'fork + exit + wait, KVM-style VM' },
+  { label: 'Redis docs: physical Xeon, 6.9 GB', value: 62, tone: 'warn', note: '9 ms per GB' },
+  { label: 'Redis docs: VMware VM, 6.0 GB', value: 77, tone: 'warn', note: '12.8 ms per GB' },
+  { label: 'Redis docs: old EC2 Xen, 6.1 GB', value: 1460, tone: 'bad', note: '239 ms per GB' },
+]} />
+
+**In production:** Redis reports the last fork's duration as `latest_fork_usec` in `INFO`. Keep instances small enough that it stays under your latency budget, disable transparent huge pages, and leave free memory for copy-on-write. **In Java:** never `fork()` a JVM yourself; `Runtime.exec` and `ProcessBuilder` already use `posix_spawn` (or `vfork` on older JDKs).
+</DeepDive>
+
+<DeepDive title="How a few pinned threads froze Netflix services" question="Netflix moved Spring Boot services to Java 21 virtual threads. Instances stopped answering, with thousands of sockets in CLOSE_WAIT and no deadlock in the thread dump. What happened?">
+
+Netflix's write-up ("Java 21 Virtual Threads: Dude, Where's My Lock?", July 2024) traced it to pinning on 4-vCPU instances, so 4 carrier threads. Tracing code (Brave's `RealSpan.finish`, called from Micrometer) entered a `synchronized` block and then waited for a `ReentrantLock` inside Zipkin's reporter queue. That lock had been released by a platform thread that now needed it back, but it was queued behind virtual threads.
+
+<DiagramTabs tabs={[
+  {
+    label: 'JDK 21: pinned',
+    content: (
+      <StepDiagram
+        title="Four pinned virtual threads take all four carriers"
+        actors={['Virtual threads 1-4', 'Carriers (4)', 'ReentrantLock', 'Virtual thread 5']}
+        steps={[
+          { from: 'Virtual threads 1-4', to: 'Carriers (4)', label: 'enter synchronized, then lock() blocks', levels: { overview: <p>Four virtual threads each enter <code>synchronized</code> and then block on the same <code>ReentrantLock</code>.</p>, os: <p>A frame holding a monitor cannot be copied off the carrier in JDK 21, so each one <strong>pins</strong> its carrier while parked.</p> } },
+          { from: 'ReentrantLock', to: 'Virtual thread 5', label: 'lock released: next in line is virtual thread 5', levels: { overview: <p>The lock owner releases it, and the lock's queue hands it to the next waiter, a fifth virtual thread.</p> } },
+          { from: 'Virtual thread 5', to: 'Carriers (4)', label: 'needs a carrier to run: none free', note: 'stuck', levels: { overview: <p>Thread 5 now holds the lock, but it cannot run, because all four carriers are pinned by threads waiting for that lock.</p> } },
+          { from: 'Carriers (4)', to: 'Carriers (4)', label: 'nothing can make progress', levels: { overview: <p>No cycle of locks, so the JVM's deadlock detector finds nothing. New requests are accepted by the OS, get a virtual thread each, and never run: sockets pile up in <code>CLOSE_WAIT</code>.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: 'JDK 24+: unmounts',
+    content: (
+      <StepDiagram
+        title="JEP 491: the monitor belongs to the virtual thread"
+        actors={['Virtual threads 1-4', 'Carriers (4)', 'ReentrantLock', 'Virtual thread 5']}
+        steps={[
+          { from: 'Virtual threads 1-4', to: 'Carriers (4)', label: 'enter synchronized, lock() blocks → unmount', levels: { overview: <p>Since JDK 24 HotSpot records monitor ownership per virtual thread, so blocked threads unmount even inside <code>synchronized</code>.</p> } },
+          { from: 'ReentrantLock', to: 'Virtual thread 5', label: 'lock handed to thread 5', levels: { overview: <p>Same as before.</p> } },
+          { from: 'Virtual thread 5', to: 'Carriers (4)', label: 'mounts on a free carrier, runs, releases', levels: { overview: <p>Carriers are free, so thread 5 runs, finishes and releases the lock; the others follow. Our 400-thread test went from 5,026 ms to 61 ms.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+**Lessons:** on JDK 21, pinning is not just slow, it can starve the scheduler completely; replace `synchronized` around blocking calls with `ReentrantLock` or upgrade to JDK 24 or later (25 LTS). Thread dumps on 21 did not show which virtual thread owned the lock; Netflix had to inspect a heap dump. Record the JFR event `jdk.VirtualThreadPinned` in production.
+</DeepDive>
+
+<DeepDive title="How many threads do you need?" question="Tomcat defaults to 200 threads. Is that a lot or a little, and how do you pick the number?">
+
+**Little's law**: in a stable system, the number of requests in flight equals the arrival rate times the time each one takes. If every request spends 100 ms waiting on a database, then 200 threads can sustain **at most 2,000 requests per second**, however fast the CPU is. Our pool measured exactly that: 1,993 tasks per second.
+
+For a mixed workload, Brian Goetz's rule from *Java Concurrency in Practice* gives the CPU-saturating pool size: **threads = cores × (1 + wait time ÷ compute time)**. On 4 cores, with 100 ms of waiting and 1 ms of computing per request, that is about 400 threads. With 1 ms waiting and 1 ms computing, it is 8.
+
+<CostBars unit="tasks per second, 10,000 tasks that each wait 100 ms" rows={[
+  { label: '200 threads (C pool)', value: 1993, tone: 'bad', note: 'limit 2,000/s' },
+  { label: '2,000 threads (C pool)', value: 17516, tone: 'warn', note: 'limit 20,000/s' },
+  { label: '10,000 threads (C, one per task)', value: 22814, tone: 'warn', note: 'creation cost dominates' },
+  { label: 'virtual threads, one per task (JDK 25)', value: 70422, tone: 'good', note: 'creation in µs, waiting costs ~1 KB' },
+]} />
+
+This is the real reason virtual threads and goroutines exist: when the right answer to Goetz's formula is "10,000", OS threads become the bottleneck (memory, `pid_max`, start-up), while user-space threads make "one thread per request" affordable again. But the formula still applies to what is **behind** the threads: 10,000 virtual threads calling a database with a 50-connection pool still get 50 queries at a time. Limit concurrency where the scarce resource is, with a semaphore or a connection pool, not by limiting threads.
+</DeepDive>
+
+<DeepDive title="Why Python threads do not use more cores, and what changed" question="Four Python threads doing pure computation took four times as long as one. Four processes took about the same time as one. Why, and does Python 3.14 fix it?">
+
+CPython's **global interpreter lock** lets only one thread execute Python bytecode at a time; it protects the reference counts and internal structures of every object. Threads still help with I/O (the GIL is released during blocking system calls), but CPU-bound threads take turns. Our test on Python 3.13 with the default build ([`gil.py`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/concurrency-models)):
+
+<CostBars unit="seconds for 4 units of CPU-bound work (each 0.19 s alone)" rows={[
+  { label: '4 threads (GIL build)', value: 0.80, tone: 'bad', note: 'one at a time: 4 × 0.19 s plus switching' },
+  { label: '4 processes (multiprocessing)', value: 0.23, tone: 'good', note: 'one interpreter per core' },
+]} />
+
+That is why Python web servers (Gunicorn, uWSGI) use **prefork**: one process per core, with all the costs of processes (copy-on-write, no shared objects, serialization between them).
+
+What has changed:
+
+- **Python 3.13 (October 2024)**: an optional **free-threaded build** (`python3.13t`, PEP 703) with no GIL. Reference counting becomes biased and atomic, and objects use per-object locks.
+- **Python 3.14 (October 2025)**: the free-threaded build is **officially supported** (PEP 779), no longer experimental. The Python docs put its single-thread overhead at about 1% (macOS on ARM) to 8% (x86-64 Linux) on the pyperformance suite. C extensions that are not marked as free-threading safe re-enable the GIL when imported.
+- **Python 3.14** also adds `concurrent.interpreters` (PEP 734): several interpreters in one process, each with its own GIL, a middle ground between threads and processes.
+
+The default download is still the GIL build; the ecosystem (NumPy, extensions) is migrating library by library.
+</DeepDive>
+
+## Who uses it and how <Level of="intermediate" />
+
+Six systems, six different answers to "what is the unit that waits?".
+
+### PostgreSQL: a process per connection
+
+- **Where:** `src/backend/postmaster/postmaster.c` (accepts connections and forks), `src/backend/tcop/postgres.c` (the backend's main loop).
+- **Calls:** `fork()` per new connection (on Linux, no `exec`), then plain blocking `recv`/`send` on the client socket; shared buffers live in shared memory mapped before the fork. PostgreSQL 18 adds I/O worker processes for asynchronous reads.
+- **Threads:** none for query execution; background work also runs as separate processes (checkpointer, WAL writer, autovacuum workers, parallel query workers).
+- **Twist:** isolation and simplicity: a crashing backend cannot corrupt another's private memory, and the postmaster restarts the cluster cleanly. The price is a few MB of private memory per connection and a fork per connect, which is why production setups put **PgBouncer** in front. Moving PostgreSQL to threads has been discussed on the hackers list since 2023 and remains a long-term project.
+- **Link:** [PostgreSQL architecture](https://www.postgresql.org/docs/current/tutorial-arch.html).
+
+### Apache httpd: three models behind one switch
+
+- **Where:** the MPM modules: `server/mpm/prefork`, `worker`, `event`.
+- **Calls:** prefork: `fork()` workers that `accept()` and block. Worker: several processes, each with a fixed number of threads. Event (default on most modern builds): like worker, but idle keep-alive connections are handed to a listener thread running epoll, so a thread is held only while a request is being processed.
+- **Threads:** configurable: `StartServers`, `ThreadsPerChild`, `MaxRequestWorkers`.
+- **Twist:** prefork survives for non-thread-safe modules (old `mod_php`). Event shows the general direction: threads for work, an event loop for waiting.
+- **Link:** [Apache MPMs](https://httpd.apache.org/docs/2.4/mpm.html).
+
+### Tomcat: a thread pool, now optionally virtual
+
+- **Where:** `org.apache.tomcat.util.net.NioEndpoint` (a poller thread with a Java NIO selector) and the connector's executor.
+- **Calls:** the poller waits for readable sockets with epoll, then hands each request to a worker thread that runs the servlet with blocking calls.
+- **Threads:** `maxThreads` 200 by default, plus acceptor and poller threads. With `useVirtualThreads="true"` (Java 21+), each request gets a virtual thread instead.
+- **Twist:** a hybrid: event loop for connections, thread per request for code. Our [Tomcat topic](../tomcat/) measured a quick request waiting 3.9 s behind 10 slow uploads on platform threads and 7 ms on virtual threads.
+- **Link:** [Tomcat](../tomcat/).
+
+### Go: goroutines on an M:N scheduler
+
+- **Where:** `src/runtime/proc.go` (the scheduler: G goroutines, M OS threads, P processors), `netpoll_epoll.go`.
+- **Calls:** `clone` for M threads (a few per P), `futex` to park idle Ms, `epoll_wait` in the netpoller, and `tgkill(SIGURG)` for **asynchronous preemption** (since Go 1.14) so a tight loop cannot hold a P forever.
+- **Threads:** `GOMAXPROCS` Ps (CPU count, or the container's CPU limit since Go 1.25), plus extra Ms for goroutines blocked in system calls or cgo.
+- **Twist:** the only mainstream runtime where blocking-style code, M:N threads and preemption have been the default since day one. Stacks start at 2 KB and grow by copying.
+- **Link:** [Go scheduler source](https://go.dev/src/runtime/proc.go).
+
+### Erlang and RabbitMQ: isolated processes, millions of them
+
+- **Where:** the BEAM VM's schedulers (`erts/emulator/beam/erl_process.c`); in RabbitMQ, every queue, connection and channel is an Erlang process.
+- **Calls:** one scheduler OS thread per core, plus dirty schedulers for long native work and an I/O polling thread using epoll.
+- **Threads:** a handful of OS threads per core run any number of Erlang processes, each with its own small heap (a few hundred words at start) and mailbox.
+- **Twist:** processes share **nothing**: they communicate only by copying messages, garbage-collect independently (no stop-the-world pauses across the VM), and are preempted after a budget of "reductions" (function calls). Supervisors restart crashed processes, the "let it crash" model.
+- **Link:** [RabbitMQ](../rabbitmq/).
+
+### Python web servers: prefork around the GIL
+
+- **Where:** Gunicorn's `arbiter.py` (the master) and worker classes (`sync`, `gthread`, `gevent`, `uvicorn` for asyncio).
+- **Calls:** the master forks workers that share the listening socket, exactly like Step 1; `gthread` adds a thread pool per worker; asyncio workers run an event loop.
+- **Threads:** the common advice is 2 × cores + 1 worker processes; threads only help I/O-bound apps because of the GIL.
+- **Twist:** memory is the limit: each worker holds its own copy of the app once copy-on-write is broken, which led Instagram to disable Python's garbage collector (see incidents). Free-threaded Python 3.14 may move this world back toward threads.
+- **Link:** [Gunicorn design](https://docs.gunicorn.org/en/stable/design.html).
+
+### Side by side
+
+| | Unit that waits | Scheduled by | Memory per idle unit | Isolation | Typical count |
+|---|---|---|---|---|---|
+| PostgreSQL | process | kernel | MBs | full | hundreds (pooler in front) |
+| Apache event | thread (+ epoll for idle) | kernel | ~40 KB + app | per process | thousands |
+| Tomcat | platform or virtual thread | kernel / JVM | ~40 KB / ~1 KB | none | 200 / unlimited |
+| Go | goroutine | Go runtime (preemptive) | ~3 KB | none | millions |
+| Erlang / RabbitMQ | Erlang process | BEAM (preemptive) | ~3 KB | full (no shared memory) | millions |
+| Gunicorn | process (+ threads or a loop) | kernel | tens of MB | full | 2 × cores + 1 |
+
+## In production <Level of="intermediate" />
+
+### Containers change the CPU count
+
+A container with a 2-CPU limit on a 64-core host still sees 64 CPUs in `/proc/cpuinfo`. A runtime that sizes itself by the core count starts 64 GC threads, 64 carriers or `GOMAXPROCS=64`, uses its 200 ms of CPU per 100 ms period in a burst, and is **throttled** by the kernel for the rest of the period: tail latency jumps by up to the full period (100 ms by default).
+
+| Runtime | Container-aware since | Override |
+|---|---|---|
+| JVM | JDK 10 and 8u191 (cgroup v1), JDK 15 and 11.0.16 (cgroup v2) | `-XX:ActiveProcessorCount=N` |
+| Go | **Go 1.25** (August 2025): `GOMAXPROCS` defaults to the CPU limit, rounded up, and follows changes at runtime | `GOMAXPROCS` env; before 1.25, Uber's `automaxprocs` library |
+| Node.js / libuv | `os.availableParallelism()` (Node 18.14+) | `UV_THREADPOOL_SIZE` |
+| Python | `os.process_cpu_count()` (3.13) | worker count in Gunicorn |
+
+Watch `nr_throttled` and `throttled_usec` in `/sys/fs/cgroup/cpu.stat`. A steadily rising `nr_throttled` with idle-looking CPU graphs is the classic sign.
+
+### Limits to raise or respect
+
+| Setting | Why |
+|---|---|
+| `kernel.pid_max`, `kernel.threads-max`, `ulimit -u` | Total threads. Java fails with `OutOfMemoryError: unable to create native thread`, which is usually this, not heap. |
+| cgroup `pids.max` (Kubernetes `podPidsLimit`) | Per-container task limit; protects the node from a fork bomb or a thread leak. |
+| `vm.max_map_count` | Thread stacks and memory-mapped files share it. |
+| Thread pool sizes | Tomcat `maxThreads`, HikariCP `maximumPoolSize`, ForkJoin parallelism: size them together, by Little's law, around the scarcest resource. |
+
+### What to watch
+
+- **Thread count over time** (`/proc/PID/status` `Threads:`, JVM `jvm.threads.live`): a slow climb is a leak; a jump to the pool maximum means work is waiting downstream.
+- **Pool queue depth and wait time**: requests waiting for a thread is the first sign of saturation, long before CPU is high.
+- **Run queue and CPU pressure**: `/proc/pressure/cpu` (`some avg10` is the share of time runnable tasks waited for a CPU), load average above core count.
+- **Context switches**: `nonvoluntary_ctxt_switches` growing fast means CPU contention (preemption); `voluntary` means blocking.
+- **Virtual threads**: JFR `jdk.VirtualThreadPinned` and `jdk.VirtualThreadSubmitFailed`; the carrier count (should stay near the CPU count).
+- **Forks**: Redis `latest_fork_usec`, PostgreSQL connection rate (each connect is a fork).
+
+### Rules of thumb from our measurements
+
+- An idle OS thread costs about **32 to 40 KB** of real memory, mostly in the kernel; 10,000 threads ≈ 400 MB.
+- A blocked virtual thread costs about **1 KB** on the heap; a goroutine about **3 KB**.
+- A context switch costs about **0.5 µs** directly, waking an idle CPU in a VM about **11 µs**.
+- `fork()` costs about **14 ms per GB** of resident memory on a VM.
+- A 200-thread pool with 100 ms waits tops out at **2,000 requests per second**.
+
+## Variants and alternatives <Level of="intermediate" />
+
+| Model | Unit | Good at | Weak at | Examples |
+|---|---|---|---|---|
+| Process per request / prefork | process | Isolation, crash safety, non-thread-safe code | Memory, fork cost, sharing data | PostgreSQL, Apache prefork, Gunicorn sync, PHP-FPM |
+| Thread per request | OS thread | Simple blocking code, shared caches | 10,000+ concurrent waits | classic Tomcat, Spring MVC on platform threads |
+| Thread pool + queue | OS thread, reused | Bounding CPU and memory, CPU-bound work | Little's law ceiling for waiting work | `ThreadPoolExecutor`, Tomcat, .NET thread pool |
+| Event loop (reactor) | callback | Huge numbers of idle connections, one thread | Any blocking or CPU-heavy handler stalls all | Nginx, Redis, Node.js, Netty ([event loop](../event-loop/)) |
+| Async/await, coroutines | future / coroutine | Readable async code, no thread per wait | "Function coloring": async spreads through the codebase | JavaScript, C#, Python asyncio, Rust Tokio, Kotlin |
+| M:N user threads | virtual thread, goroutine | Blocking-style code at event-loop scale | Hidden costs: pinning, no preemption (Java), native calls | Java 21+, Go |
+| Actors | isolated process with a mailbox | Fault tolerance, distribution, no shared state | Message copying, mailbox overload | Erlang/Elixir, Akka/Pekko, Orleans |
+| Thread per core, shared nothing | one OS thread per core, data partitioned | Predictable latency, no locks | Hot partitions, cross-core requests | Seastar (ScyllaDB), Redpanda, Dragonfly |
+| Data parallel | work-stealing tasks | CPU-bound loops over data | I/O | Fork/Join, parallel streams, Rayon, OpenMP |
+
+**How to choose:** CPU-bound → a pool sized to cores (or data-parallel tasks). Many waits on the JVM → virtual threads on JDK 25 or later. Many idle connections with tiny handlers → an event loop. Need isolation between tenants or unsafe code → processes. Want crash recovery and distribution built in → actors.
+
+## Common mistakes and incidents <Level of="expert" />
+
+<Incident title="Netflix: virtual threads pinned, services stopped answering" when="July 2024">
+After enabling Java 21 virtual threads in Spring Boot 3 services, some instances stopped serving traffic. Four virtual threads blocked on a <code>ReentrantLock</code> while inside a <code>synchronized</code> block in tracing code (Brave and Zipkin reporter) pinned all four carriers of a 4-vCPU instance; the thread next in line for the lock could not be scheduled. Thread dumps showed no deadlock and no lock owner. Fixed for good by JEP 491 in JDK 24. Lesson: on JDK 21, audit <code>synchronized</code> around blocking calls before switching to virtual threads, and record <code>jdk.VirtualThreadPinned</code>.
+</Incident>
+
+<Incident title="Instagram: Python's garbage collector broke copy-on-write" when="2017">
+Instagram's Django tier runs under uWSGI in prefork mode. Workers started sharing most of their memory with the master, but within seconds about 110 MB per worker had become private. Profiling page faults showed the cause: CPython's cyclic garbage collector writes to the GC header of every tracked object, touching every page and forcing the kernel to copy it. Disabling the collector (<code>gc.set_threshold(0)</code>) raised shared memory per worker from about 140 MB to 225 MB, cut fleet memory by about 25%, and gave about 10% more throughput. Python 3.7 later added <code>gc.freeze()</code> for exactly this case. Lesson: prefork only saves memory if the children do not write to the shared pages, and runtimes write more than you think.
+</Incident>
+
+<Incident title="Redis: snapshots freeze large instances on slow fork()" when="Ongoing, documented by Redis">
+Each RDB snapshot or AOF rewrite forks the Redis process. The fork must copy the page tables, so the main thread stops for about 10 to 13 ms per GB of data on modern hardware and up to 239 ms per GB on old Xen-based EC2 instances, according to the Redis latency documentation. With transparent huge pages enabled, every write after the fork copies 2 MB instead of 4 KB. Lesson: watch <code>latest_fork_usec</code>, shard instead of growing one instance, disable THP, and leave memory headroom for copy-on-write.
+</Incident>
+
+<Incident title="Go services throttled in containers" when="Before Go 1.25 (2025)">
+Until Go 1.25, <code>GOMAXPROCS</code> defaulted to the host's core count, ignoring the container's CPU limit. A service with a 2-CPU limit on a large host ran dozens of runtime threads (including GC workers), exhausted its CPU quota early in each 100 ms period, and was throttled for the rest, adding up to 100 ms of tail latency. Uber's <code>automaxprocs</code> library became the standard workaround, and Go 1.25 made the container-aware default built in. Lesson: any runtime that sizes itself by CPU count must see the container's limit, not the host's.
+</Incident>
+
+### Mistakes to look for in code review
+
+- An unbounded queue in front of a thread pool (`Executors.newFixedThreadPool` uses an unbounded `LinkedBlockingQueue`): overload becomes memory growth, then an OOM.
+- A pool of virtual threads, or a cap on virtual threads with a fixed pool: limit the downstream resource with a `Semaphore` instead.
+- `synchronized` around I/O on JDK 21 to 23 with virtual threads.
+- Large `ThreadLocal` caches combined with virtual threads or very large pools.
+- CPU-heavy loops on virtual threads or on an event loop: no time slicing, so everyone else waits.
+- `fork()` in a multithreaded program and then doing anything other than `exec`: only the calling thread exists in the child, and locks held by other threads stay locked forever.
+- Blocking calls inside `CompletableFuture` or parallel streams on the common pool: they starve every other user of `ForkJoinPool.commonPool()`.
+- Forgetting cancellation: subtasks that outlive the request that started them (structured concurrency prevents this).
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Processes give the strongest isolation: a crash or memory corruption stays in one process, and the parent can restart it.',
+    'OS threads run on every core with preemptive scheduling, share memory directly, and work with every library and debugger.',
+    'Virtual threads and goroutines let simple blocking code scale to millions of concurrent waits at about 1 to 3 KB each.',
+    'Thread pools bound CPU and memory use and make capacity predictable (Little\'s law).',
+    'Actors and shared-nothing designs avoid locks entirely and isolate failures.',
+  ]}
+  cons={[
+    'Processes cost MBs each, fork time grows with memory (about 14 ms per GB), and sharing data needs IPC.',
+    'OS threads cost 32 to 40 KB each, mostly in the kernel, hit pid_max around 32,768 by default, and each contended lock costs microseconds.',
+    'Shared memory brings data races, deadlocks and visibility bugs that are hard to reproduce.',
+    'M:N runtimes hide costs: pinning (Java 21 to 23), no preemption for CPU loops in Java, native calls that block carriers.',
+    'Every model fails if what it waits on is the bottleneck: 10,000 threads behind a 50-connection pool still run 50 queries at a time.',
+  ]}
+/>
+
+## Market today and the future
+
+- **Thread per request is back, on cheap threads.** Java 21 and 25 virtual threads, Go and Kotlin coroutines let teams write blocking code at reactive scale; Spring Boot (`spring.threads.virtual.enabled`), Tomcat, Jetty, Helidon 4 and Quarkus support virtual threads, and new Java services increasingly skip reactive frameworks.
+- **Structured concurrency becomes standard Java.** Final in JDK 28 (March 2027) after seven previews, together with Scoped Values (final in 25), it gives Java the "nursery" model that Kotlin coroutines and Python's `asyncio.TaskGroup` already have: no task outlives its scope.
+- **Python is losing the GIL**, gradually: free-threaded builds are supported since 3.14, and extensions are being ported one by one. Prefork servers will stay common for years.
+- **Kernels keep making threads cheaper and scheduling programmable**: EEVDF replaced CFS in 6.6, `sched_ext` (6.12) lets companies ship custom schedulers as eBPF programs, and io_uring (see [Async I/O and io_uring](../async-io/)) reduces the system calls each thread needs.
+- **Thread-per-core, shared-nothing designs** (Seastar, Redpanda, Dragonfly, TigerBeetle's single thread) keep spreading where tail latency matters most.
+
+## References
+
+- Linux man pages: [clone(2)](https://man7.org/linux/man-pages/man2/clone.2.html), [fork(2)](https://man7.org/linux/man-pages/man2/fork.2.html), [vfork(2)](https://man7.org/linux/man-pages/man2/vfork.2.html), [posix_spawn(3)](https://man7.org/linux/man-pages/man3/posix_spawn.3.html), [futex(2)](https://man7.org/linux/man-pages/man2/futex.2.html), [pthreads(7)](https://man7.org/linux/man-pages/man7/pthreads.7.html).
+- Linux kernel source: [kernel/fork.c](https://github.com/torvalds/linux/blob/master/kernel/fork.c), [kernel/sched/core.c](https://github.com/torvalds/linux/blob/master/kernel/sched/core.c), [kernel/sched/fair.c](https://github.com/torvalds/linux/blob/master/kernel/sched/fair.c) (EEVDF).
+- Ulrich Drepper and Ingo Molnar, [The Native POSIX Thread Library for Linux](https://akkadia.org/drepper/nptl-design.pdf) (2003).
+- OpenJDK JEPs: [444 Virtual Threads](https://openjdk.org/jeps/444), [491 Synchronize Virtual Threads without Pinning](https://openjdk.org/jeps/491), [506 Scoped Values](https://openjdk.org/jeps/506), [505](https://openjdk.org/jeps/505), [525](https://openjdk.org/jeps/525), [533](https://openjdk.org/jeps/533) and [543](https://openjdk.org/jeps/543) Structured Concurrency; [JDK 28 project page](https://openjdk.org/projects/jdk/28/); [JDK-8368226 Remove Thread.stop](https://bugs.openjdk.org/browse/JDK-8368226).
+- JDK source: [StructuredTaskScope.java](https://github.com/openjdk/jdk/blob/master/src/java.base/share/classes/java/util/concurrent/StructuredTaskScope.java) (`@since 28`).
+- InfoQ, [Java News Roundup: JDK 28 in Rampdown](https://www.infoq.com/news/2026/12/java-news-roundup-nov30-2026/) (December 2026); ADTmag, [JDK 27 heads toward September release](https://adtmag.com/articles/2026/07/31/jdk-27-heads-toward-september-release-with-default-g1-and-postquantum-tls-and-structured-concurrency.aspx).
+- Netflix Technology Blog, [Java 21 Virtual Threads: Dude, Where's My Lock?](https://netflixtechblog.com/java-21-virtual-threads-dude-wheres-my-lock-3052540e231d) (July 2024).
+- Brian Goetz et al., *Java Concurrency in Practice* (2006), chapter 8, sizing thread pools.
+- Go: [Container-aware GOMAXPROCS](https://go.dev/blog/container-aware-gomaxprocs), [Go 1.25 release notes](https://go.dev/doc/go1.25), [Go 1.14 release notes](https://go.dev/doc/go1.14) (asynchronous preemption), [runtime/proc.go](https://go.dev/src/runtime/proc.go).
+- Python: [PEP 703](https://peps.python.org/pep-0703/), [PEP 779](https://peps.python.org/pep-0779/), [PEP 734](https://peps.python.org/pep-0734/), [Python support for free threading](https://docs.python.org/3.14/howto/free-threading-python.html).
+- Instagram Engineering, [Dismissing Python Garbage Collection at Instagram](https://instagram-engineering.com/dismissing-python-garbage-collection-at-instagram-4dca40b29172) (2017).
+- Redis, [Diagnosing latency issues: latency generated by fork](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency/).
+- PostgreSQL, [Architectural fundamentals](https://www.postgresql.org/docs/current/tutorial-arch.html); Apache, [Multi-Processing Modules](https://httpd.apache.org/docs/2.4/mpm.html); Gunicorn, [Design](https://docs.gunicorn.org/en/stable/design.html).
+- Our measurements: [scripts/experiments/concurrency-models](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/concurrency-models) (spawn and context-switch costs, memory per thread, thread limits, goroutines, JDK 21 vs 25 virtual threads and pinning, structured concurrency demo, thread pool, prefork server, GIL).

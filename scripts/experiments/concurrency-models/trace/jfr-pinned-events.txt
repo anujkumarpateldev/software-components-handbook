@@ -1,0 +1,6 @@
+JFR event counts for 'Threads.java pin' (400 virtual threads sleeping inside synchronized), settings=profile
+
+JDK 21.0.13:
+ jdk.VirtualThreadPinned                   400
+JDK 25.0.5:
+ jdk.VirtualThreadPinned                     0

@@ -1,0 +1,4 @@
+JDK 21.0.13.1+2-1-24.04.1-Ubuntu, mode pin
+VirtualThread[#24]/runnable@ForkJoinPool-1-worker-2 reason:MONITOR
+    Threads.lambda$pin$9(Threads.java:120) <== monitors:1
+400 virtual threads, sleep 50 ms inside synchronized, 4 carriers: 5,034 ms (ideal 50 ms; fully pinned 5000 ms)
