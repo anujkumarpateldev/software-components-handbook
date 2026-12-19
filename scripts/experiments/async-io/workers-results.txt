@@ -1,0 +1,5 @@
+Linux 6.18.44, 4 vCPU Xeon 2.30GHz, fio 3.36, 2026-12-19
+== buffered randread, cache dropped
+iou-wrk threads: 0
+== buffered randwrite, fsync=1
+iou-wrk threads: 16

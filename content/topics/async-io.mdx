@@ -1,0 +1,928 @@
+export const tagline = 'Instead of asking the kernel "is this socket ready?" and then doing the I/O yourself, you hand the kernel the whole operation (read this file, into that buffer) and later pick up the result from a ring of completions you share with it.';
+
+## TL;DR <Level of="beginner" />
+
+- **Readiness vs completion.** epoll tells you a socket *can* be read; you still call `read()`. io_uring (and Windows IOCP) lets you say *"read it into this buffer"* and tells you when it is **done**.
+- **Two rings in shared memory.** You write requests into a **submission queue** (SQ), the kernel writes results into a **completion queue** (CQ). Both live in memory mapped into your process, so you can queue hundreds of operations and submit them with **one** system call, or with **zero** if a kernel thread polls the queue for you (SQPOLL).
+- **It works for files too.** epoll cannot help with disk I/O (a regular file is always "ready"). io_uring does buffered and direct file I/O, sockets, `accept`, `connect`, `open`, `fsync`, timeouts and about 60 other operations through one interface.
+- **Measured on Linux 6.18:** our echo server went from **1.86 system calls per request with epoll to 0.026 with io_uring**, and cold buffered random reads ran at **125,000 IOPS with io_uring against 20,000 with libaio**. But on small loopback messages, throughput was *not* better than a good epoll loop. io_uring removes system calls, not the work of the TCP stack.
+- **It is also the kernel's biggest attack surface.** Google reported in 2023 that 60% of the kernel exploits submitted to its bug bounty used io_uring; it is off on Google's production servers, unreachable for Android apps, and blocked by Docker's default seccomp profile.
+
+## Why it exists <Level of="beginner" />
+
+### Problem 1: files are never "ready"
+
+The [event loop](../event-loop/) works because sockets have a natural "not ready yet" state: no bytes have arrived. Regular files do not. Ask epoll about a file and it says "ready" immediately, even though the `read()` that follows may wait 100 µs for an SSD or 10 ms for a spinning disk, and block the whole loop. So every event-loop runtime quietly keeps a **thread pool for file I/O**: libuv runs `fs.readFile` on 4 worker threads, Java's `AsynchronousFileChannel` on Linux uses a thread pool, and PostgreSQL before version 18 relied on the kernel's readahead and many backend processes.
+
+### Problem 2: the old async APIs were broken
+
+| API | Since | What went wrong |
+|---|---|---|
+| POSIX AIO (`aio_read`) | 1990s | glibc implements it **in user space with threads**. It is a thread pool with a standard name. |
+| Linux native AIO (`io_submit`, libaio) | 2002 (Linux 2.5) | Truly asynchronous **only with `O_DIRECT`**. Buffered I/O silently becomes synchronous (we measured it below). Submission can still block on file system metadata. Two system calls per batch (`io_submit` and `io_getevents`), and every request structure is copied into the kernel. No sockets in practice. |
+| epoll + non-blocking sockets | 2002 | Great for sockets, useless for files, and at least two system calls per request (`epoll_wait` amortized, plus `read` and `write`). |
+
+### Problem 3: system calls got expensive
+
+In 2018 Meltdown and Spectre forced mitigations (page table isolation, retpolines, buffer clearing) that made every transition into the kernel slower, by hundreds of nanoseconds to microseconds depending on the CPU. A design that needs **fewer system calls per operation** suddenly mattered for every fast storage and network workload.
+
+### The answer: io_uring
+
+Jens Axboe, the Linux block layer maintainer, designed io_uring around one idea: **share the queues**. Requests and results go through ring buffers in memory that both the application and the kernel can see, so passing a request does not need a system call at all; a system call is only needed to say "go" or "I am going to sleep until something finishes".
+
+| Year | Kernel | Milestone |
+|---|---|---|
+| 2019 | 5.1 | io_uring merged: read, write, fsync, poll, fixed files and buffers, SQPOLL. liburing 0.1. |
+| 2020 | 5.5 to 5.7 | `accept`, `connect`, `send`, `recv`, `openat`, `statx`, `splice`, timeouts, provided buffers. "Fast poll" makes network I/O work without worker threads. |
+| 2020 | 5.9 | Asynchronous **buffered** reads: a page-cache miss no longer needs a worker thread. |
+| 2021 | 5.11 to 5.12 | SQPOLL without root; native kernel worker threads (`iou-wrk`). |
+| 2022 | 5.19 | **Multishot accept**, provided buffer **rings**, `COOP_TASKRUN`. |
+| 2022 | 6.0 to 6.1 | **Multishot receive**, **zero-copy send** (`SEND_ZC`), `SINGLE_ISSUER`, `DEFER_TASKRUN`. |
+| 2023 | 6.6 | `kernel.io_uring_disabled` sysctl, after Google's report; `NO_SQARRAY`. |
+| 2023 | 6.7 | Futex wait and wake, `waitid`, socket commands. |
+| 2025 | 6.15 | **Zero-copy receive** (`zcrx`) into user memory, with NIC header splitting. |
+| 2025 | | PostgreSQL 18 ships `io_method = io_uring`; Netty 4.2 makes io_uring a first-class transport. |
+
+On our test machine (Linux 6.18) the kernel reported **63 supported opcodes**; the raw list is in [`probe-output.txt`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/async-io).
+
+## Mental model <Level of="beginner" />
+
+### Order tickets on a rail
+
+In a busy kitchen, the waiter does not stand at the stove asking "is the steak ready yet?". They clip **order tickets** to a rail, the kitchen works through them in whatever order suits it, and finished plates come out on the **pass** with the ticket number on them. The waiter only walks over when they want to collect something.
+
+- The **rail of tickets** is the submission queue: you add tickets at one end, the kitchen takes them from the other.
+- The **pass** is the completion queue: finished work comes out with your ticket number (`user_data`) so you know which order it was.
+- **Ringing the bell** once for a whole batch of tickets is `io_uring_enter`.
+- A **kitchen porter who watches the rail all day** is SQPOLL: you never ring the bell, but you pay someone to stand there.
+- With epoll, by contrast, the waiter keeps asking "which tables are ready to order?" and then takes each order personally.
+
+### Readiness and completion side by side
+
+```
+epoll (readiness)                              io_uring (completion)
+-----------------                              ---------------------
+epoll_ctl(ADD, fd)        once                 SQE: RECV fd into buf      (written to shared memory)
+epoll_wait() -> "fd ready"  syscall            io_uring_enter()           one syscall for many SQEs
+read(fd, buf)               syscall              kernel does the recv, copies into buf
+handle(buf)                                    CQE: "recv done, 64 bytes" (read from shared memory)
+write(fd, reply)            syscall            handle(buf); SQE: SEND reply   (next enter submits it)
+```
+
+<Callout title="The buffer belongs to the kernel until the completion arrives">
+With epoll, your buffer is only touched during your own `read()` call. With io_uring, the kernel may write into your buffer **at any time** between submission and completion, possibly from another CPU. Freeing it, reusing it, or letting it go out of scope (a stack buffer, a garbage-collected Java array) before the CQE arrives is a memory-corruption bug. This single rule explains most of io_uring's API design: registered buffers, provided buffer rings, and the two completions of zero-copy send.
+</Callout>
+
+### Words used in this topic
+
+| Term | Meaning |
+|---|---|
+| SQ, SQE | Submission queue, and one 64-byte submission queue entry: opcode, fd, buffer address, length, offset, flags, `user_data`. |
+| CQ, CQE | Completion queue, and one 16-byte completion: `user_data`, result (bytes or `-errno`) and flags. |
+| `user_data` | 64 bits you put in the SQE that come back unchanged in the CQE, usually a pointer or an id. |
+| `io_uring_enter` | The system call that submits queued SQEs and optionally waits for completions. |
+| SQPOLL | A kernel thread (`iou-sqp-PID`) that polls the SQ, so submissions need no system call. |
+| io-wq | The kernel's worker threads (`iou-wrk-PID`) that run operations that would otherwise block. |
+| task_work | Completion work queued to run in your thread's context the next time it enters the kernel. |
+| Fixed (registered) files and buffers | fds and memory registered once, so the kernel skips per-I/O lookups and page pinning. |
+| Provided buffers / buffer ring | A pool of buffers you give the kernel; it picks one when data actually arrives. |
+| Multishot | One SQE that keeps producing CQEs (every accepted connection, every received chunk) until cancelled. |
+| Linked SQEs | `IOSQE_IO_LINK`: run the next SQE only after this one succeeds (read then write, write then fsync). |
+| Proactor | The design pattern of an event loop on completions, the twin of the reactor (epoll). |
+
+<UsedBy items={[
+  { name: 'Event loop and epoll', topic: 'event-loop', how: 'The readiness model io_uring is compared with throughout this topic.' },
+  { name: 'Node.js / libuv', how: 'epoll_ctl changes batched through io_uring since 1.50; file operations through it since 1.45, opt-in (UV_USE_IO_URING=1) since 1.49.' },
+  { name: 'Netty 4.2', how: 'IoUringIoHandler is a first-class transport next to NIO and epoll.' },
+  { name: 'PostgreSQL 18', how: 'io_method = io_uring issues data file reads asynchronously (the default is worker processes).' },
+  { name: 'RocksDB, ScyllaDB, TigerBeetle, QEMU', how: 'Storage engines and VMs that batch disk I/O through io_uring.' },
+]} />
+
+## How it works, step by step <Level of="intermediate" />
+
+Three flows: **setting up** a ring, one **file read** through its three possible paths in the kernel, and one **network receive** with fast poll and multishot. Use the depth tabs to go from the big picture to the API, the kernel and the hardware.
+
+<DiagramTabs tabs={[
+  {
+    label: '1. Setting up a ring',
+    content: (
+      <StepDiagram
+        title="io_uring_setup, mmap, register"
+        levelLabels={{ protocol: 'API' }}
+        actors={['Your program', 'Kernel', 'Shared memory', 'Registered resources']}
+        steps={[
+          {
+            from: 'Your program', to: 'Kernel', label: 'io_uring_setup(256, &params)',
+            note: 'returns a ring fd',
+            levels: {
+              overview: <p>The program asks for a ring with room for 256 submissions. Like epoll, the ring is a file: the kernel returns a file descriptor for it.</p>,
+              protocol: <p><code>params.flags</code> chooses the mode: <code>SQPOLL</code> (kernel polling thread), <code>IOPOLL</code> (busy-poll the device for completions), <code>SINGLE_ISSUER</code> and <code>DEFER_TASKRUN</code> (only one thread submits, completions run when it waits). The kernel fills <code>params.sq_off</code> and <code>params.cq_off</code> with the offsets you need to map the rings, and <code>params.features</code> with what it supports.</p>,
+              os: <p>The kernel allocates a <code>struct io_ring_ctx</code>, the SQ and CQ rings (by default twice as many CQ entries as SQ entries) and the SQE array, accounted to your memory cgroup. It returns an anonymous file, <code>anon_inode:[io_uring]</code>.</p>,
+            },
+          },
+          {
+            from: 'Your program', to: 'Shared memory', label: 'mmap(ring_fd, IORING_OFF_SQ_RING / CQ_RING / SQES)',
+            levels: {
+              overview: <p>The program maps the rings into its own address space. From now on, the program and the kernel read and write the same memory.</p>,
+              protocol: <p>Three regions: the SQ ring (head, tail, mask, flags, index array), the CQ ring (head, tail, mask, overflow counter, the CQEs themselves) and the array of 64-byte SQEs. With <code>IORING_FEAT_SINGLE_MMAP</code> (5.4) the two rings share one mapping. liburing does all of this in <code>io_uring_queue_init</code>.</p>,
+              hardware: <p>These are ordinary pages, mapped twice: once in the kernel's address space and once in yours. No copy is ever made of an SQE or CQE; both sides use CPU memory barriers to agree on when an entry is complete.</p>,
+            },
+          },
+          {
+            from: 'Your program', to: 'Registered resources', label: 'io_uring_register(FILES / BUFFERS / PBUF_RING)',
+            note: 'optional',
+            levels: {
+              overview: <p>Optionally, the program registers files and buffers once, so each later request can refer to them by index and skip some per-request setup.</p>,
+              protocol: <p><code>IORING_REGISTER_FILES</code> stores fds in a table (use <code>IOSQE_FIXED_FILE</code> and the index). <code>IORING_REGISTER_BUFFERS</code> pins memory for <code>READ_FIXED</code> and <code>WRITE_FIXED</code>. <code>IORING_REGISTER_PBUF_RING</code> creates a provided-buffer ring the kernel picks receive buffers from.</p>,
+              os: <p>Without registration, every request does an <code>fget</code>/<code>fput</code> on the file (atomic reference counts shared across threads) and, for direct I/O, pins the user pages with <code>get_user_pages</code> and unpins them after. Registration does that once.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '2. One file read, three paths',
+    content: (
+      <StepDiagram
+        title="IORING_OP_READ on a file: inline, async, or io-wq"
+        levelLabels={{ protocol: 'API' }}
+        actors={['Your program', 'io_uring core', 'Page cache / block layer', 'io-wq worker']}
+        steps={[
+          {
+            from: 'Your program', to: 'io_uring core', label: 'write SQE, advance tail, io_uring_enter(1, 1, GETEVENTS)',
+            levels: {
+              overview: <p>The program fills one SQE (read 4 KB at offset X of fd 5 into buffer B, ticket 42), publishes it by moving the SQ tail, and makes one system call: submit 1, wait for 1.</p>,
+              protocol: <p>With liburing: <code>io_uring_prep_read(sqe, fd, buf, 4096, off)</code>, <code>io_uring_sqe_set_data64(sqe, 42)</code>, <code>io_uring_submit_and_wait(&amp;ring, 1)</code>.</p>,
+              os: <p><code>io_submit_sqes</code> reads the SQE from shared memory, validates it, and calls the read handler with <code>IOCB_NOWAIT</code>: "do it now if you can without sleeping, otherwise say <code>EAGAIN</code>".</p>,
+            },
+          },
+          {
+            from: 'io_uring core', to: 'Page cache / block layer', label: 'path 1: data cached, copy now',
+            note: 'inline, ~0.3 µs',
+            levels: {
+              overview: <p>If the data is already in memory (the page cache), the kernel copies it into your buffer immediately and posts the completion before the system call even returns.</p>,
+              os: <p>This is exactly what <code>pread()</code> does, so for cached data io_uring saves only the system call, not the copy. We measured 375 ns per cached 4 KB <code>pread</code> against 345 ns per read with io_uring batching 32 reads per call: the 4 KB copy dominates.</p>,
+            },
+          },
+          {
+            from: 'io_uring core', to: 'Page cache / block layer', label: 'path 2: not cached, start the I/O, return',
+            note: 'no thread blocks',
+            levels: {
+              overview: <p>If the data must come from disk, the kernel starts the disk read and returns at once. The program is free to do other work. When the disk finishes, the completion is posted.</p>,
+              os: <p>For <code>O_DIRECT</code>, a <code>bio</code> goes to the block layer and on to the device queue; the device's completion interrupt finishes the request. For buffered reads (since 5.9), the kernel starts readahead and registers a callback on the page's wait queue instead of sleeping on it. We saw <strong>zero</strong> worker threads during cold buffered reads at 125,000 IOPS.</p>,
+              hardware: <p>On NVMe, the request becomes a 64-byte command in a hardware submission queue, and the drive answers in a hardware completion queue: the same ring design, one level down. With <code>IOPOLL</code>, the CPU polls that completion queue instead of waiting for an interrupt.</p>,
+            },
+          },
+          {
+            from: 'io_uring core', to: 'io-wq worker', label: 'path 3: would block, hand to a worker',
+            note: 'iou-wrk-PID',
+            levels: {
+              overview: <p>Some operations cannot be done without sleeping (a buffered write that must wait for memory, an <code>fsync</code>, some file systems). The kernel hands those to its own worker threads, which do the blocking call for you.</p>,
+              os: <p>io-wq workers are kernel threads named <code>iou-wrk-PID</code> that appear in your process's thread list. During random buffered writes with fsync we counted <strong>16</strong> of them. They are cheaper than a user-space thread pool (no extra system calls to hand work over), but they are still threads: watch for them, and cap them with <code>IORING_REGISTER_IOWQ_MAX_WORKERS</code>.</p>,
+            },
+          },
+          {
+            from: 'Page cache / block layer', to: 'Your program', label: 'CQE {user_data: 42, res: 4096}',
+            levels: {
+              overview: <p>Whichever path it took, the result arrives the same way: a completion with your ticket number and the number of bytes read (or a negative error code).</p>,
+              protocol: <p><code>io_uring_wait_cqe</code> or <code>io_uring_peek_cqe</code>, then <code>io_uring_cqe_seen</code> to move the CQ head. Completions can arrive in any order, which is why <code>user_data</code> exists.</p>,
+              os: <p>Completions from interrupt context are not written to the CQ directly; they are queued as <strong>task_work</strong> and run in your thread the next time it enters the kernel or waits. With <code>DEFER_TASKRUN</code> that happens only when you call <code>io_uring_enter</code> to wait, which batches them and avoids interrupting your thread.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+  {
+    label: '3. A socket receive, multishot',
+    content: (
+      <StepDiagram
+        title="Multishot RECV with a provided buffer ring"
+        levelLabels={{ protocol: 'API' }}
+        actors={['Your program', 'io_uring core', 'Socket', 'Buffer ring']}
+        steps={[
+          {
+            from: 'Your program', to: 'io_uring core', label: 'SQE: RECV_MULTISHOT fd 7, BUFFER_SELECT group 1',
+            levels: {
+              overview: <p>One request that says: "every time data arrives on connection 7, receive it into any free buffer from pool 1 and tell me". It is submitted once for the connection's whole life.</p>,
+              protocol: <p><code>io_uring_prep_recv_multishot(sqe, fd, NULL, 0, 0)</code> with <code>sqe-&gt;flags |= IOSQE_BUFFER_SELECT</code> and <code>sqe-&gt;buf_group = 1</code>. No buffer is named: the kernel chooses one when data is there.</p>,
+            },
+          },
+          {
+            from: 'io_uring core', to: 'Socket', label: 'try now: EAGAIN, arm internal poll',
+            levels: {
+              overview: <p>There is no data yet. Instead of a worker thread waiting, io_uring hooks itself onto the socket, exactly like epoll does.</p>,
+              os: <p>This is <strong>fast poll</strong> (5.7): the request adds a wait-queue entry to the socket with a callback (<code>io_poll_wake</code>). No thread sleeps and nothing is in the CQ yet. This is why io_uring needs no worker threads for network I/O.</p>,
+            },
+          },
+          {
+            from: 'Socket', to: 'io_uring core', label: 'data arrives: callback queues task_work',
+            levels: {
+              overview: <p>A packet arrives, TCP queues it on the socket, and the socket wakes everyone waiting on it, including io_uring's hook.</p>,
+              os: <p>The callback runs in softirq context, where it cannot copy to user memory. It queues task_work on the submitting task. When that task next waits in <code>io_uring_enter</code>, the task_work runs the real <code>recv</code>.</p>,
+            },
+          },
+          {
+            from: 'Buffer ring', to: 'Your program', label: 'kernel takes buffer 17, copies, posts CQE (F_MORE)',
+            note: 'request stays armed',
+            levels: {
+              overview: <p>The kernel takes a free buffer from the pool, copies the data into it, and posts a completion: "64 bytes, in buffer 17, and I am still listening". The program processes the data and later gives buffer 17 back.</p>,
+              protocol: <p>The buffer id is in <code>cqe-&gt;flags &gt;&gt; IORING_CQE_BUFFER_SHIFT</code>. <code>IORING_CQE_F_MORE</code> means the multishot request is still active; if it is missing (for example the pool ran out, <code>-ENOBUFS</code>), you must submit a new one. Return the buffer with <code>io_uring_buf_ring_add</code> and <code>io_uring_buf_ring_advance</code>, plain memory writes with no system call.</p>,
+              os: <p>Because buffers are picked only when data arrives, 10,000 idle connections hold no buffers at all. With epoll you get the same effect by reading into a shared buffer; with classic async APIs (one read with its own buffer per connection) you would pin 10,000 buffers.</p>,
+            },
+          },
+        ]}
+      />
+    ),
+  },
+]} />
+
+## Internals: kernel and hardware <Level of="expert" />
+
+### The rings in memory
+
+Each ring is an array whose size is a power of two, plus a **head** and a **tail** counter. The producer writes an entry at `tail & mask`, then moves `tail`; the consumer reads at `head & mask`, then moves `head`. The counters are 32-bit and only ever increase (they wrap around naturally), so "how many entries are waiting" is always `tail - head`.
+
+```
+                 your process                                   kernel
+SQ ring  (you produce, kernel consumes)
+   head ─────────────────────────────────────────────────► kernel advances after reading SQEs
+   tail ◄─── you advance after writing SQEs (store-release)
+   array[] ──► indexes into the SQE array (gone with IORING_SETUP_NO_SQARRAY, 6.6)
+SQEs     [ 64-byte entries: opcode, flags, fd, addr, len, off, user_data, buf_group, ... ]
+
+CQ ring  (kernel produces, you consume)
+   tail ◄─────────────────────────────────────────────────── kernel advances after writing CQEs
+   head ─── you advance after reading CQEs (store-release) ─►
+   cqes[]  [ 16-byte entries: user_data, res, flags ]
+   overflow: CQEs that did not fit, held in kernel memory (IORING_FEAT_NODROP)
+```
+
+Because both sides run at the same time on different CPUs, ordering matters. The producer must make the entry visible **before** the new tail (a store-release), and the consumer must read the tail **before** the entry (a load-acquire). On x86 these are almost free; on ARM they are real barrier instructions. liburing hides them; [`rawring.c`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/async-io) does them by hand with C11 atomics.
+
+Here is `strace` of `rawring` setting up a ring with no library. The kernel tells you where everything is (`sq_off`, `cq_off`), and two `mmap` calls on the ring fd map it:
+
+```
+io_uring_setup(8, {flags=0, sq_entries=8, cq_entries=16,
+     features=IORING_FEAT_SINGLE_MMAP|IORING_FEAT_NODROP|IORING_FEAT_FAST_POLL|... ,
+     sq_off={head=0, tail=4, ring_mask=16, ring_entries=24, flags=36, dropped=32, array=320},
+     cq_off={head=8, tail=12, ring_mask=20, ring_entries=28, overflow=44, cqes=64, flags=40}}) = 3
+mmap(NULL, 352, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_POPULATE, 3, 0) = 0x7fa525b47000            # SQ + CQ rings (single mmap)
+mmap(NULL, 512, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_POPULATE, 3, 0x10000000) = 0x7fa525b46000   # 8 SQEs × 64 bytes
+openat(AT_FDCWD, "/etc/services", O_RDONLY) = 4
+io_uring_enter(3, 8, 1, IORING_ENTER_GETEVENTS, NULL, 0) = 8                                      # submit 8 reads, wait for 1
+```
+
+Eight 4 KB reads (the whole 12.8 KB file plus the reads that hit end of file) with **one** system call. Reading a 100 MB file the same way took 3,201 calls for 25,600 reads.
+
+### Three system calls
+
+| Call | What it does |
+|---|---|
+| `io_uring_setup(entries, params)` | Creates the ring and returns its fd. `params.flags` picks the mode; `params.features` reports what the kernel supports. |
+| `io_uring_enter(fd, to_submit, min_complete, flags, ...)` | Consumes up to `to_submit` SQEs, then, with `IORING_ENTER_GETEVENTS`, sleeps until `min_complete` CQEs are available. One call can do both. With SQPOLL, also wakes the polling thread if it went to sleep (`IORING_ENTER_SQ_WAKEUP`). |
+| `io_uring_register(fd, opcode, arg, n)` | Long-lived setup: register files, buffers, provided-buffer rings, an eventfd to notify, worker limits, the ring fd itself (to skip `fdget` on every enter), restrictions, zero-copy receive queues. |
+
+Everything else, reads, writes, accepts, timeouts, is an **opcode** inside an SQE, not a system call. That is why tools that watch system calls see an io_uring program as making only `io_uring_enter` calls (see the security deep dive).
+
+### Inside the kernel: what happens to one SQE
+
+1. **Issue inline, non-blocking.** `io_submit_sqes` calls the operation with "do not sleep" semantics (`IOCB_NOWAIT`, `MSG_DONTWAIT`). Cached reads, sends with room in the socket buffer, `accept` with a waiting connection: all complete right here.
+2. **If it would block on a pollable file** (sockets, pipes), arm **fast poll**: hook a callback on the file's wait queue and return. When the file becomes ready, the callback queues task_work, which retries the operation in your task. Multishot requests stay hooked.
+3. **If it would block on something else** (buffered writes that need memory, `fsync`, `openat` on some file systems, `statx`), **punt to io-wq**: a pool of kernel worker threads per task, split into *bounded* workers (for regular file and block I/O, capped by default at the smaller of the SQ size and 4 × CPUs) and *unbounded* workers (for things that may wait forever, like sockets without fast poll).
+4. **Block-device direct I/O** is submitted to the block layer and completes from the device interrupt; with `IOPOLL` the submitting task polls the device's completion queue instead.
+5. **Post the CQE**, usually through task_work so it runs in your task's context. `COOP_TASKRUN` (5.19) stops the kernel from interrupting your thread with an IPI to run it; `DEFER_TASKRUN` (6.1) holds it until you next wait, which together with `SINGLE_ISSUER` (6.0) lets the kernel skip locking on the completion side.
+
+### SQPOLL: no system calls at all
+
+With `IORING_SETUP_SQPOLL`, the kernel starts a thread (`iou-sqp-PID`) that spins on your SQ tail. You write SQEs and move the tail; it picks them up within microseconds. After `sq_thread_idle` milliseconds without work it goes to sleep and sets `IORING_SQ_NEED_WAKEUP` in the SQ flags, and your next submit must call `io_uring_enter` with `IORING_ENTER_SQ_WAKEUP`. liburing checks this flag for you. Pin the thread to a core (`IORING_SETUP_SQ_AFF`, `sq_thread_cpu`); if it shares a core with your application thread, both spin and everything slows to a crawl (our first benchmark run sat there until we killed it). Since 5.11 SQPOLL no longer needs root, and several rings can share one SQ thread with `IORING_SETUP_ATTACH_WQ`.
+
+### Registered files and buffers, and why they help
+
+For every non-fixed request the kernel must look up the fd in your fd table and take a reference on the `struct file` (an atomic increment that bounces between cores if several threads share the table), then drop it on completion. For direct I/O into a non-registered buffer it must also **pin** the user pages (`get_user_pages`) so they cannot move while the device DMAs into them, then unpin them. Registering does both once. In our cached-read test, registered file and buffers took 345 ns per read against 387 ns without (about 11% faster); fio on the disk showed no difference, because the disk, not the CPU, was the limit.
+
+### Buffers that the kernel picks: provided buffer rings
+
+A server with 10,000 connections cannot afford to post a receive with its own 16 KB buffer on every connection: that pins 160 MB for mostly idle sockets. **Provided buffers** (5.7) and **buffer rings** (5.19) invert this. You register a ring of buffers; a receive with `IOSQE_BUFFER_SELECT` takes one only when data arrives and reports its id in the CQE. You put buffers back by writing to the ring, no system call. Since 6.10, **bundles** let one receive or send cover several buffers at once.
+
+### Zero-copy send and receive
+
+- **`SEND_ZC`** (6.0) sends directly from your pages: the NIC DMAs from your buffer instead of the kernel copying into a socket buffer. You get **two** CQEs: the first says the send was queued (`IORING_CQE_F_MORE` set), the second, with `IORING_CQE_F_NOTIF`, says the kernel no longer needs your buffer. Only then may you reuse it. It pays off for large sends (tens of KB and up) on real NICs; on loopback and for small messages the extra bookkeeping costs more than the copy it saves.
+- **`zcrx`** (6.15) receives into user memory: the NIC must split headers from payload (header/data split), headers go through the kernel TCP stack, and payloads land in an area you registered. You return consumed buffers through a refill ring. It needs NIC support and flow steering configured outside the kernel API, so for now it is for specialised high-bandwidth servers.
+
+### Everything is an operation
+
+On our Linux 6.18 machine the probe listed 63 opcodes. Grouped:
+
+| Group | Opcodes |
+|---|---|
+| File I/O | `READ`, `WRITE`, `READV`, `WRITEV`, `READ_FIXED`, `WRITE_FIXED`, `READ_MULTISHOT`, `FSYNC`, `SYNC_FILE_RANGE`, `FALLOCATE`, `FADVISE`, `FTRUNCATE`, `SPLICE`, `TEE` |
+| File system | `OPENAT`, `OPENAT2`, `CLOSE`, `STATX`, `RENAMEAT`, `UNLINKAT`, `MKDIRAT`, `SYMLINKAT`, `LINKAT`, `GETXATTR`, `SETXATTR`, `FGETXATTR`, `FSETXATTR` |
+| Network | `SOCKET`, `BIND`, `LISTEN`, `ACCEPT`, `CONNECT`, `SEND`, `RECV`, `SENDMSG`, `RECVMSG`, `SEND_ZC`, `SENDMSG_ZC`, `RECV_ZC`, `SHUTDOWN` |
+| Waiting and control | `POLL_ADD`, `POLL_REMOVE`, `EPOLL_CTL`, `EPOLL_WAIT`, `TIMEOUT`, `TIMEOUT_REMOVE`, `LINK_TIMEOUT`, `ASYNC_CANCEL`, `NOP`, `MSG_RING`, `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_WAITV`, `WAITID` |
+| Resources | `PROVIDE_BUFFERS`, `REMOVE_BUFFERS`, `FILES_UPDATE`, `FIXED_FD_INSTALL`, `PIPE`, `MADVISE`, `URING_CMD` (pass-through to drivers, such as NVMe commands and socket options) |
+
+### See it yourself
+
+The ring is a file, and its fdinfo shows the rings' counters and the requests that are waiting. Our io_uring echo server, serving three clients:
+
+```
+$ ls -l /proc/PID/fd
+3 -> anon_inode:[io_uring]
+$ cat /proc/PID/fdinfo/3
+SqMask:  0xfff             # 4,096 SQ entries
+SqHead:  166830            # every SQE ever submitted has been consumed
+SqTail:  166830
+CqMask:  0x3fff            # 16,384 CQ entries
+CqHead:  333654            # two CQEs per SQE: the multishot receives keep producing
+CqTail:  333656            # two CQEs waiting for us right now
+SqThread: -1               # no SQPOLL thread
+PollList:                  # requests parked on a wait queue (fast poll)
+  op=27, task_works=0      # RECV (multishot), one per client
+  op=13, task_works=0      # ACCEPT (multishot), the listener
+```
+
+The kernel has 17 io_uring tracepoints (on 6.18). Counting a few of them with `bpftrace` for 2 seconds on the same server:
+
+```
+sudo mount -t tracefs nodev /sys/kernel/tracing    # if not mounted
+sudo bpftrace -e 'tracepoint:io_uring:io_uring_submit_req { @submit[str(args->op_str)] = count(); }
+                  tracepoint:io_uring:io_uring_complete { @complete = count(); }
+                  tracepoint:io_uring:io_uring_queue_async_work { @to_io_wq = count(); }'
+@submit[SEND]: 215637      # only sends are submitted per message; receives were armed once
+@complete: 448635          # about two completions per request: one recv, one send
+@to_io_wq: 0               # no request needed a worker thread
+```
+
+And to spot the threads io_uring creates for you: `ps -eLo pid,tid,comm | grep iou-` lists `iou-wrk-PID` (io-wq workers) and `iou-sqp-PID` (SQPOLL threads).
+
+## Build it yourself <Level of="intermediate" />
+
+All the code is in [`scripts/experiments/async-io`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/async-io): `rawring.c` (no library), `uring_echo.c` (a TCP echo server), `batch.c` and `disk.sh` (the measurements). You need Linux 6.1 or later and liburing (2.5 is packaged in Ubuntu 24.04; we built 2.16 from source for the newest helpers).
+
+### Step 1: the rings by hand
+
+Writing it once without a library is the fastest way to see that there is no magic: a struct in shared memory and a counter. The core of `rawring.c`:
+
+```c
+/* submit: fill SQEs at the tail, then publish the new tail */
+unsigned tail = *sq_tail;
+while (inflight < QD) {
+  unsigned idx = tail & *sq_mask;
+  struct io_uring_sqe *sqe = &sqes[idx];
+  memset(sqe, 0, sizeof *sqe);
+  sqe->opcode = IORING_OP_READ;
+  sqe->fd = fd;
+  sqe->addr = (unsigned long)(bufs + idx * BS);
+  sqe->len = BS;
+  sqe->off = off;
+  sqe->user_data = off;                       /* comes back in the CQE */
+  sq_array[idx] = idx;
+  tail++; inflight++; off += BS;
+}
+atomic_store_explicit((_Atomic unsigned *)sq_tail, tail, memory_order_release);
+
+/* one system call: submit everything and wait for at least one completion */
+syscall(__NR_io_uring_enter, ring_fd, queued, 1, IORING_ENTER_GETEVENTS, NULL, 0);
+
+/* reap: read CQEs from head to tail, then publish the new head */
+unsigned head = *cq_head;
+while (head != atomic_load_explicit((_Atomic unsigned *)cq_tail, memory_order_acquire)) {
+  struct io_uring_cqe *cqe = &cqes[head & *cq_mask];
+  total += cqe->res;                          /* bytes read, or -errno */
+  head++; inflight--;
+}
+atomic_store_explicit((_Atomic unsigned *)cq_head, head, memory_order_release);
+```
+
+### Step 2: the same with liburing
+
+liburing wraps the system calls, the mapping, the barriers and the SQPOLL wakeup logic. In real code, use it (or a language binding built on the same ideas):
+
+```c
+struct io_uring ring;
+io_uring_queue_init(256, &ring, 0);
+
+struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+io_uring_prep_read(sqe, fd, buf, 4096, offset);
+io_uring_sqe_set_data64(sqe, 42);
+io_uring_submit_and_wait(&ring, 1);             /* io_uring_enter(fd, 1, 1, GETEVENTS) */
+
+struct io_uring_cqe *cqe;
+io_uring_peek_cqe(&ring, &cqe);
+printf("request %llu read %d bytes\n", cqe->user_data, cqe->res);
+io_uring_cqe_seen(&ring, cqe);                  /* move the CQ head */
+```
+
+### Step 3: a network server, the modern way
+
+`uring_echo.c` is the io_uring twin of the [event loop topic's](../event-loop/) `echo_epoll.c`. Four ideas make it efficient:
+
+```c
+/* 1. one thread submits, completions are processed only when it waits */
+p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQSIZE;
+
+/* 2. a pool of 2,048 receive buffers shared by all connections */
+br = io_uring_setup_buf_ring(&ring, NBUFS, BGID, 0, &ret);
+for (int i = 0; i < NBUFS; i++) io_uring_buf_ring_add(br, bufbase + i * BUFSZ, BUFSZ, i, mask, i);
+io_uring_buf_ring_advance(br, NBUFS);
+
+/* 3. one multishot accept for the listener, one multishot recv per connection */
+io_uring_prep_multishot_accept(sqe, listen_fd, NULL, NULL, 0);
+...
+io_uring_prep_recv_multishot(sqe, client_fd, NULL, 0, 0);
+sqe->flags |= IOSQE_BUFFER_SELECT;  sqe->buf_group = BGID;
+
+/* 4. the loop: one system call submits all sends and waits for the next completions */
+for (;;) {
+  io_uring_submit_and_wait(&ring, 1);
+  io_uring_for_each_cqe(&ring, head, cqe) { ... }   /* accepts, receives, sends */
+  io_uring_cq_advance(&ring, seen);
+}
+```
+
+The first version we wrote echoed every received buffer with its own `SEND`, and it passed a 64-byte test. With 60 KB messages it was silently wrong, for two reasons that are easy to miss:
+
+| Bug | Why | Fix |
+|---|---|---|
+| Replies could be **reordered** | io_uring does not order independent SQEs. Two sends on one socket may run in either order, especially if the first has to wait for socket buffer space. | Keep **one send in flight per connection** and queue the rest (what `uring_echo.c` does), or link them with `IOSQE_IO_LINK`. |
+| **Short sends** | A `SEND` on a stream socket may send only part of the buffer, just like `send()`. | `MSG_WAITALL` on the send (io_uring retries until all is sent), or resubmit the rest. |
+| Multishot quietly stops | When the buffer pool is empty the receive ends with `-ENOBUFS` and no `IORING_CQE_F_MORE`. | Check `F_MORE` on every multishot CQE and re-arm; size the pool for peak load. |
+| Buffer reused too early | The kernel may still be reading from it (sends) or writing to it (receives). | Recycle a buffer only after its send's CQE; for `SEND_ZC`, after the notification CQE. |
+| CQ overflow | The kernel produces completions faster than you read them (multishot makes this easy). | Size the CQ (`IORING_SETUP_CQSIZE`), reap often; overflowed CQEs are kept but cost extra work, and `IORING_SQ_CQ_OVERFLOW` tells you it happened. |
+| Closing an fd with requests pending | Requests keep a reference to the file; the socket does not really close until they finish. | Cancel first (`io_uring_prep_cancel_fd`), then close, or use `IORING_OP_CLOSE` in a link. |
+
+### Step 4: measure it
+
+**System calls per request**, echo server, 50 clients, 64-byte messages, counted with `bpftrace` on the `raw_syscalls` tracepoint over 4 seconds of load ([`syscalls.sh`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/async-io)):
+
+<CostBars unit="system calls per request" rows={[
+  { label: 'epoll loop: read + write + epoll_wait', value: 1.86, tone: 'warn', note: '744,765 read, 744,765 write, 15,153 epoll_wait' },
+  { label: 'io_uring: io_uring_enter only', value: 0.026, tone: 'good', note: '15,957 calls for about 620,000 requests' },
+]} />
+
+**Throughput** of the same two servers on one core (median of 5 runs of 8 seconds; run-to-run spread on this VM was up to ±25%, see `net-results.txt`):
+
+<CostBars unit="requests/s on one core" rows={[
+  { label: 'epoll, 50 clients', value: 198890, tone: 'good', note: 'p99 0.47 ms' },
+  { label: 'io_uring, 50 clients', value: 165652, tone: 'warn', note: 'p99 0.46 ms' },
+  { label: 'epoll, 500 clients', value: 148860, tone: 'warn', note: 'bimodal: 130k to 248k across runs' },
+  { label: 'io_uring, 500 clients', value: 174081, tone: 'good', note: 'steady: 167k to 180k' },
+]} />
+
+Seventy times fewer system calls did **not** make the server faster with 50 clients. Each request still runs the whole TCP stack twice (receive and send) on the same core; on this VM (a CPU with Enhanced IBRS, so no page-table-isolation cost on syscall entry) a system call costs only about 140 ns (one `io_uring_enter` with a single NOP, measured below), while a loopback round trip of TCP processing costs several microseconds. The io_uring server pays instead for SQE and CQE handling, buffer-ring bookkeeping and task_work. With 500 clients, batches grow and io_uring became the steadier of the two. The OpenJDK Loom team saw the same with their io_uring poller prototype, which they found slower than the epoll poller. For small request-response traffic, io_uring is roughly on par with a good epoll loop; it wins when system calls are expensive (older CPUs with KPTI, VMs with costly exits), when you batch, and when you also do file I/O.
+
+### Rules to keep
+
+1. **Never touch a buffer between submission and completion.** Not the data, not its lifetime.
+2. **Do not assume order.** Completions arrive in any order; operations on the same fd may run in any order unless you link them.
+3. **Handle every result code**: short reads and writes, `-EAGAIN` is rare but `-ECANCELED`, `-ENOBUFS`, `-ETIME` are normal.
+4. **Check `IORING_CQE_F_MORE`** on every multishot completion.
+5. **One ring per thread**, and tell the kernel (`SINGLE_ISSUER`, `DEFER_TASKRUN`). Use `MSG_RING` to pass work between rings.
+6. **Check for io_uring at startup and fall back to epoll or threads.** It may be disabled by sysctl, seccomp or an old kernel.
+
+### When to use a library instead
+
+Unless you are writing a runtime: **liburing** (C), **Netty 4.2** (Java), **tokio-uring**, **monoio** or **glommio** (Rust), **Seastar** (C++), libuv (Node.js uses it internally), or **PostgreSQL**'s and **RocksDB**'s own layers if you work on those. They handle fallbacks, buffer lifetime and kernel version differences.
+
+## In Java <Level of="expert" />
+
+### What the JDK does today
+
+**No released JDK uses io_uring.** On Linux:
+
+| API | How it is implemented |
+|---|---|
+| `SocketChannel` + `Selector` | epoll (`EPollSelectorImpl`), readiness only. |
+| Virtual threads blocking on sockets | Park on the JDK's internal epoll pollers. |
+| `FileChannel.read` / `write` | Blocking `pread` / `pwrite`. A virtual thread doing file I/O **pins its carrier**, so the JDK temporarily adds a carrier thread to compensate. |
+| `AsynchronousFileChannel` (NIO.2) | A **thread pool** doing blocking reads and writes, exactly the problem io_uring was built to remove. |
+| `AsynchronousSocketChannel` | epoll plus a thread pool for callbacks. |
+
+The Loom project keeps io_uring prototypes on a branch: an io_uring-based poller for virtual threads (enabled with `-Djdk.io_uring=true` in those builds) that its own notes say performed **worse** than the epoll poller, and planned experiments with SQPOLL and direct reads and writes. The direction is clear, but for now io_uring reaches Java through libraries.
+
+### Netty's io_uring transport
+
+Netty is where Java gets io_uring today. In Netty 4.2 the transport is a plug-in `IoHandler`, so switching is one line:
+
+```java
+EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, IoUringIoHandler.newFactory());   // or EpollIoHandler, NioIoHandler
+new ServerBootstrap().group(group).channel(IoUringServerSocketChannel.class) ...
+```
+
+Inside, the transport (classes `IoUringIoHandler`, `SubmissionQueue`, `CompletionQueue`, `IoUringBufferRing`) maps the rings through JNI and drives them from the event loop thread: one ring per event loop, reads and writes as SQEs, `IoUringBufferRingConfig` for provided buffer rings, and zero-copy writes (`PendingZeroCopyWrites`). Check availability at startup with `IoUring.isAvailable()` and `IoUring.unavailabilityCause()`, which reports a disabled sysctl or a seccomp block.
+
+We ran the same echo server ([`NettyEcho.java`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/async-io/java)) on Netty 4.2.22 with each transport, one event loop thread, JVM pinned to one core, OpenJDK 21 (median of 3 runs of 8 s after a warm-up):
+
+<CostBars unit="requests/s, 50 clients" rows={[
+  { label: 'Netty epoll (native, JNI)', value: 206023, tone: 'good', note: 'p99 0.38 ms' },
+  { label: 'Netty NIO (JDK Selector)', value: 204343, tone: 'good', note: 'p99 0.35 ms' },
+  { label: 'Netty io_uring', value: 126158, tone: 'warn', note: 'p99 0.54 ms' },
+]} />
+
+<CostBars unit="requests/s, 500 clients" rows={[
+  { label: 'Netty epoll (native, JNI)', value: 193077, tone: 'good' },
+  { label: 'Netty io_uring', value: 149510, tone: 'warn', note: 'runs: 126k, 150k, 190k' },
+  { label: 'Netty NIO (JDK Selector)', value: 131962, tone: 'warn' },
+]} />
+
+On this workload, Netty's native epoll transport was the fastest and the io_uring transport the slowest at 50 clients. That is consistent with our C results: tiny loopback messages leave little system-call overhead to remove, and the io_uring path adds its own bookkeeping. Measure your own traffic before switching, and keep epoll as the fallback either way.
+
+### Memory: why io_uring and the Java heap do not mix
+
+The kernel holds a raw address into your buffer from submission to completion. The Java heap moves objects during GC, so **a heap `byte[]` can never be given to io_uring directly**. Everything must be off-heap: direct `ByteBuffer`s, Netty's pooled direct buffers, or `MemorySegment`s from the FFM API (JDK 22). Registered buffers additionally count against locked memory: before Linux 5.12 against `RLIMIT_MEMLOCK` (often only 64 KB, a common startup failure), and since then against the memory cgroup.
+
+### From Java without Netty
+
+- **FFM API (JDK 22, JEP 454)**: call liburing or the raw system calls from pure Java, and map the rings as `MemorySegment`s. Several open-source projects do this; treat them as experimental.
+- **Vert.x, Reactor Netty, gRPC-Java**: run on Netty, so they can use its io_uring transport through configuration.
+
+### Java gotchas
+
+- **Containers**: a JVM in Docker gets `EPERM` from `io_uring_setup` with the default seccomp profile; Netty falls back to epoll or NIO only if your code chooses the transport conditionally.
+- **Pinned carriers**: file I/O from virtual threads still blocks a carrier thread today; for heavy file I/O use a bounded platform-thread pool or a library with io_uring underneath.
+- **Native memory**: rings, buffer rings and registered buffers are off-heap and do not show in heap dumps; track them with Native Memory Tracking and the process RSS.
+
+## Advanced deep dives <Level of="expert" />
+
+<DeepDive title="Is io_uring faster than epoll?" question="Our echo server makes 70 times fewer system calls with io_uring. Why is it not 70 times faster, and when does io_uring actually win?">
+
+Put the two request paths side by side and count where the time goes. For one 64-byte echo over loopback, both servers run the same TCP receive path (softirq, socket queue, wakeup) and the same TCP send path (segment, loopback "transmit", receive on the other side). Only the glue around them differs.
+
+<DiagramTabs tabs={[
+  {
+    label: 'epoll: one request',
+    content: (
+      <StepDiagram
+        title="epoll echo: three system calls around the TCP work"
+        levelLabels={{ protocol: 'API' }}
+        actors={['NIC / loopback', 'Kernel TCP', 'epoll', 'App']}
+        steps={[
+          { from: 'NIC / loopback', to: 'Kernel TCP', label: 'segment arrives, queued on socket', levels: { overview: <p>The TCP stack processes the packet and queues 64 bytes on the socket.</p>, os: <p>The socket's wait-queue callback <code>ep_poll_callback</code> adds the fd to the epoll ready list.</p> } },
+          { from: 'epoll', to: 'App', label: 'epoll_wait returns (amortized)', levels: { overview: <p>One <code>epoll_wait</code> returns many ready sockets under load: we measured 15,153 calls for about 750,000 requests.</p> } },
+          { from: 'App', to: 'Kernel TCP', label: 'read(fd) → copy 64 B', levels: { overview: <p>System call number one per request: enter the kernel, lock the socket, copy, return.</p>, os: <p>Each entry and exit costs about 100 to 150 ns on this CPU, more with KPTI or in a VM with expensive exits.</p> } },
+          { from: 'App', to: 'Kernel TCP', label: 'write(fd) → TCP send', levels: { overview: <p>System call number two: the send path runs inline, all the way through loopback.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: 'io_uring: one request',
+    content: (
+      <StepDiagram
+        title="io_uring echo: multishot recv, batched send"
+        levelLabels={{ protocol: 'API' }}
+        actors={['NIC / loopback', 'Kernel TCP', 'io_uring', 'App']}
+        steps={[
+          { from: 'NIC / loopback', to: 'Kernel TCP', label: 'segment arrives, queued on socket', levels: { overview: <p>Same TCP work as before.</p>, os: <p>The armed multishot recv's poll callback queues <strong>task_work</strong> to the app thread instead of waking it into a system call.</p> } },
+          { from: 'Kernel TCP', to: 'io_uring', label: 'task_work: copy into ring buffer, post CQE', levels: { overview: <p>When the app next enters the kernel, the kernel runs the pending receives, picks a buffer from the buffer ring, copies the data and writes a CQE.</p>, os: <p>With <code>DEFER_TASKRUN</code> this happens only inside <code>io_uring_enter(GETEVENTS)</code>, in a batch, never by interrupting the app.</p> } },
+          { from: 'io_uring', to: 'App', label: 'app reads CQE from shared memory', levels: { overview: <p>No system call: a load-acquire of the CQ tail.</p> } },
+          { from: 'App', to: 'io_uring', label: 'SEND SQE written, submitted with the next enter', levels: { overview: <p>One <code>io_uring_enter</code> submits hundreds of sends and waits for the next batch: 0.026 calls per request.</p>, os: <p>The send still runs the whole TCP send path, inline inside that enter.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+The work io_uring removes is the system-call entry and exit (about 140 ns each on our CPU, measured with a NOP). The work it adds is SQE and CQE handling, buffer selection, task_work, and per-request bookkeeping in the kernel. The work it cannot remove is TCP itself, several microseconds per round trip. All our numbers in one place:
+
+<CostBars unit="requests/s on one core, 50 clients" rows={[
+  { label: 'C epoll loop', value: 198890, tone: 'good' },
+  { label: 'Netty epoll', value: 206023, tone: 'good' },
+  { label: 'C io_uring loop (multishot, buffer ring)', value: 165652, tone: 'warn' },
+  { label: 'Netty io_uring', value: 126158, tone: 'warn' },
+]} />
+
+**When io_uring wins on networking:**
+- **Expensive system calls.** On CPUs that need page table isolation (KPTI, older Intel) or in VMs where syscalls are slower, each saved `read`/`write` is worth more. Our CPU has Enhanced IBRS and no Meltdown exposure, the best case for epoll.
+- **Large batches and many connections.** With 500 clients our io_uring server was steadier (167k to 180k across runs) than epoll (130k to 248k).
+- **Big transfers.** `SEND_ZC` avoids copying large payloads (small sends are cheaper to copy), and `zcrx` (6.15) avoids the receive copy, which no epoll design can do.
+- **Mixed file and network I/O** on one thread, without a separate thread pool.
+
+**What others found:** Jens Axboe's [io_uring and networking](https://github.com/axboe/liburing/wiki/io_uring-and-networking-in-2023) notes recommend exactly the combination we used (multishot receive, buffer rings, `DEFER_TASKRUN`, `SINGLE_ISSUER`) and report gains from it; small-message benchmarks like ours and the OpenJDK Loom team's show parity. Measure your own traffic.
+</DeepDive>
+
+<DeepDive title="Why libaio could not do buffered I/O, and io_uring can" question="With the page cache cold, libaio managed 20,000 IOPS and io_uring 125,000 on the same file. What is different inside the kernel?">
+
+A buffered read that misses the page cache has to: allocate page-cache pages, submit a block I/O, **sleep until the device finishes**, then copy into your buffer. Linux native AIO (2002) calls the file system's normal `read_iter` from inside `io_submit`. For `O_DIRECT` the file system can queue the bio and return. For buffered I/O it sleeps waiting for the page, **inside `io_submit`**. So "asynchronous" libaio becomes a synchronous read with extra steps, and queue depth 32 buys nothing.
+
+io_uring handles the same miss in three ways, cheapest first:
+
+<DiagramTabs tabs={[
+  {
+    label: 'libaio, buffered, cache miss',
+    content: (
+      <StepDiagram
+        title="libaio: io_submit blocks on the page"
+        actors={['App', 'io_submit', 'Page cache', 'NVMe']}
+        steps={[
+          { from: 'App', to: 'io_submit', label: '32 iocbs submitted', levels: { overview: <p>The app hopes to queue 32 reads.</p> } },
+          { from: 'io_submit', to: 'Page cache', label: 'miss: allocate page, start readahead', levels: { overview: <p>The first read misses the cache.</p> } },
+          { from: 'Page cache', to: 'NVMe', label: 'one bio', levels: { overview: <p>One read goes to the device.</p> } },
+          { from: 'NVMe', to: 'App', label: 'sleep until it completes, then the next iocb', note: 'effective queue depth 1', levels: { overview: <p>The submitting thread sleeps for each read in turn. We measured 20,326 IOPS at an average of 1,525 µs: queue depth 32, device depth 1.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: 'io_uring, buffered, cache miss',
+    content: (
+      <StepDiagram
+        title="io_uring: async buffered read (Linux 5.9+)"
+        levelLabels={{ protocol: 'API' }}
+        actors={['App', 'io_uring', 'Page cache', 'NVMe']}
+        steps={[
+          { from: 'App', to: 'io_uring', label: '32 READ SQEs, one enter', levels: { overview: <p>The app queues 32 reads.</p> } },
+          { from: 'io_uring', to: 'Page cache', label: 'try with IOCB_NOWAIT | IOCB_WAITQ', levels: { overview: <p>The read is tried without blocking. On a miss the kernel starts readahead and returns <code>-EIOCBQUEUED</code>.</p>, os: <p><code>filemap_read</code> registers a wait-queue entry on the page's lock bit instead of sleeping. All 32 reads go to the device at once.</p> } },
+          { from: 'Page cache', to: 'NVMe', label: '32 bios in flight', levels: { overview: <p>The device sees the full queue depth.</p> } },
+          { from: 'NVMe', to: 'App', label: 'page unlocked → task_work → copy → CQE', levels: { overview: <p>When a page arrives, the wake function queues task_work, which retries the copy and posts the CQE. We measured 125,200 IOPS at 251 µs, with <strong>zero</strong> worker threads.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: 'When io-wq workers appear',
+    content: (
+      <StepDiagram
+        title="Operations that can only block go to iou-wrk threads"
+        actors={['App', 'io_uring', 'io-wq', 'File system']}
+        steps={[
+          { from: 'App', to: 'io_uring', label: 'buffered WRITE + FSYNC', levels: { overview: <p>Buffered writes can block on page locks, journal space or writeback throttling; fsync waits for the device.</p> } },
+          { from: 'io_uring', to: 'io-wq', label: 'NOWAIT attempt fails → punt', levels: { overview: <p>The request is handed to a kernel worker thread.</p>, os: <p>Bounded workers per ring are capped at min(SQ entries, 4 × CPUs). With fio at queue depth 32 on 4 CPUs we counted <strong>16 iou-wrk threads</strong>.</p> } },
+          { from: 'io-wq', to: 'File system', label: 'blocking call, synchronously', levels: { overview: <p>The worker does the plain blocking call. This is a thread pool, just inside the kernel.</p> } },
+          { from: 'io-wq', to: 'App', label: 'CQE posted', levels: { overview: <p>The app sees the same CQE either way; only <code>ps -eLf</code>, fdinfo and the <code>io_uring_queue_async_work</code> tracepoint reveal the difference.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+<CostBars unit="IOPS, 4 KB random reads, queue depth 32" rows={[
+  { label: 'libaio, buffered (cold cache)', value: 20326, tone: 'bad', note: 'avg 1,525 µs: io_submit blocks' },
+  { label: 'io_uring, buffered (cold cache)', value: 125200, tone: 'good', note: 'avg 251 µs, 0 worker threads' },
+  { label: 'io_uring, O_DIRECT', value: 216808, tone: 'good', note: 'no page cache at all' },
+]} />
+
+Measured with fio 3.36 on a 4 GB file, `drop_caches` before each buffered run, 15 s per run ([`disk.sh`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/async-io), [`workers.sh`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/async-io)). This is the reason PostgreSQL 18 could add asynchronous I/O without switching to `O_DIRECT`: its `io_uring` method issues buffered reads, and its default `worker` method is a pool of I/O processes that does the same job portably.
+</DeepDive>
+
+<DeepDive title="SQPOLL: zero system calls, one burned core" question="With SQPOLL the application never enters the kernel. Is that free performance?">
+
+With `IORING_SETUP_SQPOLL`, the kernel starts a thread named `iou-sqp-<pid>` that spins on your SQ tail. Write an SQE, bump the tail, and the thread picks it up: no system call. After `sq_thread_idle` milliseconds with nothing to do it sleeps and sets `IORING_SQ_NEED_WAKEUP` in the shared flags; your next submit must then call `io_uring_enter(IORING_ENTER_SQ_WAKEUP)` (liburing checks this for you).
+
+<CostBars unit="IOPS, O_DIRECT 4 KB random reads, queue depth 32" rows={[
+  { label: 'io_uring, normal', value: 216808, tone: 'good', note: 'ctx switches 100,925' },
+  { label: 'io_uring, registered files + buffers', value: 206527, tone: 'good' },
+  { label: 'io_uring, SQPOLL', value: 190474, tone: 'warn', note: 'ctx switches 23; fio thread at 99.7% user CPU' },
+]} />
+
+<CostBars unit="ns per cached 4 KB read (batch.c)" rows={[
+  { label: 'pread, 1 system call each', value: 375, tone: 'warn' },
+  { label: 'io_uring, batches of 32', value: 387, tone: 'warn', note: '0.031 system calls per read' },
+  { label: 'io_uring, batches of 32, registered', value: 345, tone: 'good' },
+  { label: 'io_uring, SQPOLL, batches of 32', value: 368, tone: 'warn', note: '0 system calls, plus a second core' },
+]} />
+
+On our 4-vCPU VM, SQPOLL was **not** faster: context switches dropped from 100,925 to 23, but the work moved to a polling kernel thread that occupies another core at 100%, and fio's own thread spun on the completion ring at 99.7% user CPU. For cached reads, the copy dominates; removing one system call per 32 reads saves almost nothing. SQPOLL pays off when:
+
+- you have spare cores (or dedicate one per ring, with `IORING_SETUP_SQ_AFF`), and
+- request rates are high and steady, so the thread rarely sleeps, and
+- system calls are expensive on your platform.
+
+It hurts when cores are scarce (containers with a CPU quota: the SQPOLL thread counts against the cgroup), when load is bursty (each idle period costs a wakeup), or when many rings each start their own thread (share one with `IORING_SETUP_ATTACH_WQ`). libuv turned its SQPOLL ring **off** by default in 1.49; its source now says "SQPOLL is all kinds of buggy" and refuses it on kernels before 5.10.186, where the polling thread could spin at 100% CPU.
+</DeepDive>
+
+<DeepDive title="Why security teams turn io_uring off" question="Google disabled io_uring on its production servers and Docker blocks it by default. What makes it so risky, and what are the options?">
+
+io_uring is a second system-call interface. Around 60 operations (63 on our 6.18 kernel) reach file systems, the network stack and the scheduler, but not through the normal system-call entry. That has two consequences.
+
+**1. A large, young, complex kernel surface.** Shared memory written concurrently by user space, reference counting on files and buffers across async contexts, cancellation, linked requests and multishot state machines are exactly where use-after-free and race bugs live. Google's kernelCTF reward program reported in June 2023 that **60% of submissions exploited io_uring**, with about **$1 million** paid for those bugs. Google's response: io_uring disabled on ChromeOS and on Google's production servers, blocked for Android apps through seccomp, and under review for GKE Autopilot.
+
+**2. Monitoring that hooks system calls goes blind.** Many security tools watch `openat`, `connect`, `read` and `write` through syscall tracepoints or seccomp. An `IORING_OP_OPENAT` or `IORING_OP_CONNECT` never passes through those hooks. In April 2025 ARMO published **"Curing"**, a proof-of-concept rootkit that does all its work through io_uring; Falco did not see it, Microsoft Defender for Endpoint on Linux did not detect it, and Tetragon only did when configured with kprobes or LSM hooks rather than syscall hooks.
+
+<DiagramTabs tabs={[
+  {
+    label: 'CVE-2023-2598: the bug',
+    content: (
+      <StepDiagram
+        title="Fixed buffers that were not what they seemed (Linux 6.3)"
+        actors={['Attacker', 'io_uring_register', 'Page tables', 'Physical memory']}
+        steps={[
+          { from: 'Attacker', to: 'io_uring_register', label: 'register buffer: same page mapped many times', levels: { overview: <p>The attacker maps one physical page many times in a row and registers the whole range as a fixed buffer.</p> } },
+          { from: 'io_uring_register', to: 'Page tables', label: 'pin pages, coalesce into one folio', levels: { overview: <p>A 6.3 optimization (commit 57bebf807e2a) merged the pages into a single large folio if they looked contiguous.</p>, os: <p>The check confirmed that all pages belonged to the same folio, but not that they were consecutive pages of it. Repeating one page passed.</p> } },
+          { from: 'Attacker', to: 'Physical memory', label: 'READ_FIXED / WRITE_FIXED past the page', levels: { overview: <p>I/O through the buffer then addressed physical memory <strong>beyond</strong> that one page: arbitrary read and write of kernel memory, so local root.</p> } },
+          { from: 'io_uring_register', to: 'Attacker', label: 'fixed in 6.4-rc1 and 6.3.2', note: 'commit 776617db78c6', levels: { overview: <p>The fix checks that the pages are consecutive. The bug lived in released kernels for weeks.</p> } },
+        ]}
+      />
+    ),
+  },
+  {
+    label: 'What operators do about it',
+    content: (
+      <StepDiagram
+        title="Ways to limit io_uring"
+        actors={['Admin', 'sysctl', 'seccomp', 'LSM / eBPF']}
+        steps={[
+          { from: 'Admin', to: 'sysctl', label: 'kernel.io_uring_disabled (6.6+)', levels: { overview: <p><code>0</code>: everyone may create rings. <code>1</code>: only processes with <code>CAP_SYS_ADMIN</code> or in the group <code>kernel.io_uring_group</code>. <code>2</code>: nobody, <code>io_uring_setup</code> fails with <code>EPERM</code>.</p> } },
+          { from: 'Admin', to: 'seccomp', label: 'block the 3 system calls', levels: { overview: <p>Docker's default profile has blocked <code>io_uring_setup</code>, <code>io_uring_enter</code> and <code>io_uring_register</code> since Engine 25 (moby PR #46762), and the maintainers declined to re-add them (issue #47532). Many Kubernetes runtimes ship a similar RuntimeDefault profile; check yours.</p> } },
+          { from: 'Admin', to: 'LSM / eBPF', label: 'audit io_uring operations', levels: { overview: <p>SELinux and Smack have io_uring hooks (<code>io_uring.override_creds</code>, <code>sqpoll</code>, <code>cmd</code>). eBPF tools can attach to <code>io_uring_submit_req</code> tracepoints or the LSM hooks to see every operation.</p> } },
+          { from: 'Admin', to: 'Admin', label: 'or: allow for one service only', levels: { overview: <p>Run the database with a custom seccomp profile or in <code>io_uring_group</code>, and keep it off for everything else.</p> } },
+        ]}
+      />
+    ),
+  },
+]} />
+
+The code moved into its own `io_uring/` directory in Linux 6.0 and has been hardened since, but the default in containers is still "off", so **any software that uses io_uring must fall back gracefully** when `io_uring_setup` returns `EPERM` or `ENOSYS`. Netty, libuv, PostgreSQL and RocksDB all do.
+</DeepDive>
+
+## Who uses it and how <Level of="intermediate" />
+
+Six technologies, the same five questions each. Every one of them **also keeps a non-io_uring path**, because io_uring may be missing, disabled or blocked.
+
+### PostgreSQL 18
+
+- **Where:** `src/backend/storage/aio/` (the new AIO subsystem: `aio.c`, `method_worker.c`, `method_io_uring.c`, `method_sync.c`), used by read streams in sequential scans, bitmap heap scans and vacuum.
+- **Calls:** with `io_method = io_uring`, each backend gets its own ring (created in the postmaster before fork) and issues **buffered** `READV` SQEs into shared buffers. Writes are still synchronous in 18.
+- **Threads:** none extra. The default `io_method = worker` instead hands reads to `io_workers` background processes (3 by default), which works on every platform; `sync` keeps the old behavior.
+- **Twist:** the project's announcement claims up to **3x** faster reads from storage. `effective_io_concurrency` now defaults to 16, and the new `pg_aios` view shows I/O in flight. io_uring needs a build with `--with-liburing` and a kernel and container that allow it.
+- **Link:** [PostgreSQL 18 release](https://www.postgresql.org/about/news/postgresql-18-released-3142/).
+
+### Node.js and libuv
+
+- **Where:** libuv `src/unix/linux.c` (`uv__iou_init`, `uv__epoll_ctl_prep`).
+- **Calls:** every loop has a small ring (no SQPOLL) used to **batch `epoll_ctl` changes** into one `io_uring_enter` (always on since 1.50). File operations (`read`, `write`, `fsync`, `statx`, `openat`, `close`, `rename` and more) go through a second ring with SQPOLL **only if** `UV_USE_IO_URING=1` and the loop enables it.
+- **Threads:** file I/O normally stays on the libuv thread pool (4 threads, `UV_THREADPOOL_SIZE`).
+- **Twist:** libuv shipped io_uring file I/O on by default in 1.45 (2023), then hit a string of kernel bugs (a `CLOSE` bug, `EOWNERDEAD`, 32-bit ARM, ppc64), the setuid privilege bug (CVE-2024-22017) and SQPOLL CPU spins. It now uses io_uring only where it is safe and cheap: as a faster `epoll_ctl`. It is a good example of how a widely deployed runtime adopts a new kernel API: carefully, with an exit.
+- **Link:** [libuv ChangeLog](https://github.com/libuv/libuv/blob/v1.x/ChangeLog).
+
+### Netty
+
+- **Where:** `transport-native-io_uring` (`IoUringIoHandler`, `IoUringSocketChannel`), JNI code that maps the rings and calls `io_uring_enter`.
+- **Calls:** `ACCEPT`, `CONNECT`, `RECV`, `SEND`/`WRITEV` and `POLL_ADD` SQEs per channel, submitted in batches from the event loop; newer kernels can use provided buffer rings for receives.
+- **Threads:** the usual Netty model, one ring per event loop thread, so N rings for N cores.
+- **Twist:** first-class since 4.2 (April 2025), a one-line swap (`IoUringIoHandler.newFactory()`), and `IoUring.isAvailable()` to fall back. In our test it was slower than Netty's epoll transport for small messages (see In Java).
+- **Link:** [Netty 4.2 release notes](https://netty.io/news/2025/04/03/4-2-0.html).
+
+### RocksDB
+
+- **Where:** `env/io_posix.cc` (`PosixRandomAccessFile::MultiRead`, `ReadAsync`), compiled in when liburing is present.
+- **Calls:** `MultiGet` submits the block reads for many keys as one batch of `READ` SQEs; iterators with `ReadOptions::async_io = true` prefetch the next blocks asynchronously instead of blocking on each.
+- **Threads:** one thread-local ring per reading thread; no worker pool.
+- **Twist:** RocksDB stores data in files that are mostly cached, so the win is on the **cache misses** that otherwise serialize: the RocksDB team reported large latency reductions for `MultiGet` and scans on remote and local flash.
+- **Link:** [Asynchronous IO in RocksDB](https://rocksdb.org/blog/2022/10/07/asynchronous-io-in-rocksdb.html).
+
+### ScyllaDB and Seastar
+
+- **Where:** Seastar `src/core/reactor_backend.cc`: backends `io_uring`, `asymmetric_io_uring`, `linux-aio`, `epoll`.
+- **Calls:** one reactor thread per core, each with its own ring, everything `O_DIRECT` with Seastar's own I/O scheduler deciding how much to keep in flight per disk.
+- **Threads:** thread-per-core, no shared state; the reactor picks io_uring first when the build has liburing and the kernel supports it, then linux-aio, then epoll (`--reactor-backend` overrides).
+- **Twist:** Seastar was built on Linux AIO with `O_DIRECT` years before io_uring, because AIO worked well for that one case. io_uring added sockets and buffered I/O to the same completion model.
+- **Link:** [Seastar](https://github.com/scylladb/seastar).
+
+### TigerBeetle and QEMU
+
+- **TigerBeetle** (financial database, Zig): all disk and network I/O on one thread through io_uring on Linux (`src/io/linux.zig`), kqueue on macOS, IOCP on Windows; `O_DIRECT` files. Its single-threaded, deterministic design fits a completion queue well, and a TigerBeetle engineer co-authored the 2025 paper on io_uring in databases cited below.
+- **QEMU**: `-drive aio=io_uring` (since QEMU 5.0) runs a guest's disk I/O through io_uring instead of a thread pool (`aio=threads`) or Linux AIO (`aio=native`), and the `io_uring` and `nvme-io_uring` block drivers use it via libblkio.
+
+### Side by side
+
+| | API surface | Rings | Fallback | Main win |
+|---|---|---|---|---|
+| PostgreSQL 18 | buffered reads | one per backend process | worker processes (default) | read-ahead without O_DIRECT |
+| libuv / Node | `epoll_ctl` batching; files opt-in | one or two per loop | thread pool, plain epoll | fewer system calls |
+| Netty 4.2 | sockets | one per event loop | epoll, NIO | fewer system calls, future zero-copy |
+| RocksDB | batched block reads | one per thread | synchronous `pread` | parallel cache misses |
+| Seastar | O_DIRECT files and sockets | one per core | linux-aio, epoll | full device queue depth per core |
+| TigerBeetle | O_DIRECT files and sockets | one | kqueue, IOCP on other OSes | one thread, no locks |
+
+## In production <Level of="intermediate" />
+
+### Will it even start?
+
+| Check | Command | What it means |
+|---|---|---|
+| Kernel version | `uname -r` | 5.10 LTS has the basics; 5.19+ for multishot accept and buffer rings; 6.1+ for `DEFER_TASKRUN`; 6.15+ for zero-copy receive. |
+| Allowed by sysctl | `sysctl kernel.io_uring_disabled` | 0 everyone, 1 root or `kernel.io_uring_group` only, 2 nobody (Linux 6.6+). Hardened setups set 1 or 2. |
+| Allowed by seccomp | `grep Seccomp /proc/self/status` and your container runtime's profile | Docker's default profile returns `EPERM` for the three io_uring system calls. |
+| What the kernel supports | `io_uring_get_probe()` (our [`probe.c`](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/async-io)) | 63 of 66 opcodes on our 6.18 kernel. Probe opcodes, never assume from the version. |
+| Locked memory | `ulimit -l` | Registered buffers count against `RLIMIT_MEMLOCK` before 5.12 and against the memory cgroup after. |
+
+### What to watch
+
+- **`iou-wrk-*` threads** (`ps -eLf | grep iou-wrk`): a growing count means requests are falling back to blocking workers (buffered writes, `fsync`, file systems without NOWAIT support). We saw 0 for cold buffered reads and 16 for buffered writes with `fsync`.
+- **`iou-sqp-*` threads** at 100% CPU: SQPOLL is on; make sure it was meant to be and that it is not fighting the app for a core.
+- **`/proc/PID/fdinfo/<ring fd>`**: SQ and CQ head and tail, pending polls (`PollList`), registered files and buffers, `CqOverflowList`. A non-empty overflow list means the app is not reaping completions fast enough.
+- **Tracepoints** (`/sys/kernel/tracing/events/io_uring/`, 17 on 6.18): `io_uring_queue_async_work` counts worker punts, `io_uring_cqe_overflow` counts overflows, `io_uring_complete` gives per-request latency with bpftrace.
+- **Security tooling**: confirm your EDR or runtime security agent sees io_uring operations (LSM or io_uring tracepoints, not only syscall hooks).
+
+### Rules for operators
+
+- Decide per service, not per fleet: allow io_uring for the database or proxy that benefits and keep it disabled elsewhere (`io_uring_disabled=1` plus `io_uring_group`, or a per-container seccomp profile).
+- Patch kernels promptly: most io_uring fixes reach stable and LTS kernels within weeks.
+- Test the fallback path: start the service once with io_uring blocked and confirm it still works.
+- Size CPU quotas for SQPOLL and io-wq threads: both count against the container's cgroup.
+
+## Variants and alternatives <Level of="intermediate" />
+
+| Approach | Model | Files | Sockets | System calls per op | Where |
+|---|---|---|---|---|---|
+| Blocking calls on a thread pool | sync | yes | yes | 1 or more, plus thread handoff | libuv fs, Java `AsynchronousFileChannel`, PostgreSQL `io_method=worker` |
+| epoll / kqueue + non-blocking | readiness | no | yes | about 2 | Nginx, Redis, Netty epoll, Go |
+| POSIX AIO (`aio_read`) | completion (emulated) | yes | rarely | threads in glibc | legacy code |
+| Linux AIO (`io_submit`, libaio) | completion | O_DIRECT only | no | 2 per batch | MySQL InnoDB, Seastar, fio |
+| **io_uring** | completion, shared rings | yes, buffered and direct | yes | 0 to 1 per batch | this topic |
+| Windows IOCP | completion | yes | yes | 1 per op plus 1 per batch of completions | .NET, SQL Server, Netty-free Windows servers |
+| Windows IoRing (Windows 11) | completion, shared rings | reads (files) | no | 1 per batch | modelled on io_uring |
+| Kernel bypass (SPDK, DPDK, AF_XDP) | user-space polling drivers | NVMe via SPDK | NIC via DPDK | 0, a dedicated core polls | storage appliances, trading, telecom |
+| macOS / BSD | kqueue (+ POSIX AIO on FreeBSD) | partial | yes | about 2 | no io_uring equivalent |
+
+**When to pick io_uring:** heavy file I/O (especially buffered I/O you cannot make `O_DIRECT`), mixed file and network I/O on one thread, storage engines and databases, proxies moving large payloads (zero-copy), or platforms where system calls are expensive. **When not to:** small request-response network traffic already well served by epoll, environments where it is blocked (most containers by default), portable code that must run on macOS, or teams without the capacity to maintain a fallback path.
+
+## Common mistakes and incidents <Level of="expert" />
+
+<Incident title="Google: 60% of kernel exploits used io_uring" when="June 2023">
+Google's kernelCTF vulnerability reward program found that 60% of exploit submissions targeted io_uring, and paid around $1 million for io_uring bugs. Google disabled io_uring on ChromeOS and its production servers and blocked it for Android apps with seccomp. The kernel then gained <code>kernel.io_uring_disabled</code> in Linux 6.6. Lesson: a powerful new interface is also a new attack surface; ship it behind a switch.
+</Incident>
+
+<Incident title="CVE-2023-2598: physical memory read and write through fixed buffers" when="May 2023">
+A Linux 6.3 optimization coalesced registered buffer pages into one folio without checking that the pages were consecutive. Mapping the same page repeatedly let an unprivileged user read and write physical memory beyond it, giving local root. Fixed in 6.4-rc1 and 6.3.2 (commit 776617db78c6). Lesson: performance shortcuts in reference-counted, pinned-memory code are where io_uring bugs come from; see the security deep dive.
+</Incident>
+
+<Incident title="'Curing': a rootkit invisible to syscall-based security tools" when="April 2025">
+ARMO released a proof-of-concept rootkit that performs file, network and process operations entirely through io_uring. Falco did not detect it, Microsoft Defender for Endpoint on Linux did not either, and Tetragon only did with kprobe or LSM-based policies. Lesson: if your detection hooks system calls, io_uring operations bypass it; hook LSM or io_uring tracepoints, or disable io_uring where it is not needed.
+</Incident>
+
+<Incident title="Node.js: setuid did not drop io_uring privileges (CVE-2024-22017)" when="February 2024">
+libuv created its io_uring instance early. Rings capture the credentials of the process that created them, so after the program called <code>setuid()</code> to drop root, file operations submitted through the ring still ran as root. Node.js 20.11.1 and 21.6.2 fixed it; libuv later made io_uring file I/O opt-in. Lesson: operations through io_uring run with the ring's credentials, which may not be the caller's current ones.
+</Incident>
+
+<Incident title="Docker blocks io_uring by default" when="Docker Engine 25, January 2024">
+Docker removed <code>io_uring_setup</code>, <code>io_uring_enter</code> and <code>io_uring_register</code> from its default seccomp profile (moby PR #46762). Applications that had used io_uring without a fallback started failing with <code>EPERM</code> inside containers (moby issue #47532), and the maintainers declined to re-allow it. Lesson: always handle <code>EPERM</code> and <code>ENOSYS</code> from <code>io_uring_setup</code> and fall back.
+</Incident>
+
+### Mistakes to look for in code review
+
+- **Buffer freed or reused before its CQE**: the kernel may still write into it. With send, the buffer must stay valid until the completion (and until the `F_NOTIF` CQE with `SEND_ZC`).
+- **Two sends in flight on one stream socket**: they can complete out of order or short. Keep one send per socket in flight, or link them (we hit exactly this, see Build it yourself).
+- **Ignoring `IORING_CQE_F_MORE`**: when a multishot request's CQE lacks it, the request has ended (often `ENOBUFS`) and must be re-armed, or the connection silently stops receiving.
+- **Not recycling provided buffers**: the buffer ring empties, receives fail with `ENOBUFS`.
+- **CQ smaller than the work in flight**: completions overflow; size the CQ (`IORING_SETUP_CQSIZE`) for multishot traffic.
+- **Using the ring from several threads** without `SINGLE_ISSUER` discipline or locks: the SQ is not thread-safe.
+- **Short reads and writes treated as errors or as complete**: a CQE `res` smaller than requested is normal.
+- **No fallback** when `io_uring_setup` fails.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'True asynchronous I/O for files, including buffered I/O, which epoll and libaio cannot do: 125,200 vs 20,326 IOPS on cold random reads in our test.',
+    'Batches many operations per system call, or none with SQPOLL: 0.026 system calls per echo request in our server.',
+    'One interface for files, sockets, timeouts, accept, open, fsync, futexes and more, all on one thread.',
+    'Features no readiness API can offer: registered buffers, provided buffer rings, zero-copy send and receive, NVMe passthrough, linked requests.',
+    'Fills devices with deep queues from a single thread: 216,808 IOPS at queue depth 32 vs 23,652 at depth 1.',
+  ]}
+  cons={[
+    'A large and young kernel attack surface: disabled at Google, blocked in Docker by default, invisible to syscall-based monitoring.',
+    'Linux only, and features depend on kernel version: you must probe and keep a fallback.',
+    'Harder to program: buffer lifetimes, ordering, multishot re-arming and CQ overflow are your problem.',
+    'Not automatically faster: on small loopback messages our io_uring servers were 15% to 40% slower than epoll.',
+    'SQPOLL and io-wq hide CPU use in kernel threads, which complicates capacity planning in containers.',
+  ]}
+/>
+
+## Market today and the future
+
+io_uring is the standard way to do high-performance storage I/O on Linux. Databases and storage engines (PostgreSQL 18, RocksDB, ScyllaDB, TigerBeetle and many research systems), virtualization (QEMU), and benchmark tools (fio) use it, usually next to a fallback. On the network side it is available in Netty, Tokio's ecosystem (tokio-uring, monoio, glommio), Seastar and libuv, but epoll is still the default almost everywhere: the gains for small messages are modest, and the security posture keeps it switched off in many container platforms.
+
+Where it is heading:
+
+- **Database design around the ring.** A 2025 study ([Jasny et al.](https://arxiv.org/abs/2512.04859)) found that swapping io_uring in as a drop-in replacement gave only 1.06x to 1.10x, while redesigning around batching, registered buffers, `DEFER_TASKRUN`, passthrough and polling gave about 2x, and up to 2.3x on a 400 Gbit/s network shuffle.
+- **Zero-copy networking.** `SEND_ZC` and zero-copy receive (`zcrx`, 6.15) let proxies and storage servers move data without touching it with the CPU, the one thing a readiness API cannot provide.
+- **NVMe passthrough** (`IORING_OP_URING_CMD`) sends NVMe commands straight to the driver, skipping the block layer, close to SPDK speeds without leaving the kernel.
+- **More of the system through one ring**: futexes, `waitid`, `bind`, `listen`, pipes and `epoll_wait` itself are now io_uring operations.
+- **Security pressure stays.** Expect hardened distributions and container platforms to keep io_uring off by default, with per-service opt-in through `io_uring_group` or seccomp, and security agents adding io_uring-aware detection.
+- **Other platforms copy the idea.** Windows 11's IoRing uses the same shared-ring design for file reads.
+
+## References
+
+- Jens Axboe, [Efficient IO with io_uring](https://kernel.dk/io_uring.pdf) (2019), the original design document.
+- Jens Axboe, [io_uring and networking in 2023](https://github.com/axboe/liburing/wiki/io_uring-and-networking-in-2023), liburing wiki.
+- [liburing](https://github.com/axboe/liburing) and its man pages: [io_uring(7)](https://man7.org/linux/man-pages/man7/io_uring.7.html), [io_uring_setup(2)](https://man7.org/linux/man-pages/man2/io_uring_setup.2.html), [io_uring_enter(2)](https://man7.org/linux/man-pages/man2/io_uring_enter.2.html), [io_uring_register(2)](https://man7.org/linux/man-pages/man2/io_uring_register.2.html).
+- Linux kernel source: [io_uring/](https://github.com/torvalds/linux/tree/master/io_uring), [include/uapi/linux/io_uring.h](https://github.com/torvalds/linux/blob/master/include/uapi/linux/io_uring.h).
+- Linux kernel docs: [io_uring_disabled sysctl](https://docs.kernel.org/admin-guide/sysctl/kernel.html#io-uring-disabled), [io_uring zero copy Rx](https://docs.kernel.org/networking/iou-zcrx.html).
+- LWN: [Ringing in a new asynchronous I/O API](https://lwn.net/Articles/776703/) (2019).
+- Google Security Blog, [Learnings from kCTF VRP's 42 Linux kernel exploits submissions](https://security.googleblog.com/2023/06/learnings-from-kctf-vrps-42-linux.html) (June 2023).
+- [CVE-2023-2598](https://nvd.nist.gov/vuln/detail/CVE-2023-2598), fixed by commit [776617db78c6](https://github.com/torvalds/linux/commit/776617db78c6).
+- ARMO, [io_uring rootkit bypasses Linux security tools](https://www.armosec.io/blog/io_uring-rootkit-bypasses-linux-security/) (April 2025).
+- Docker: [moby PR #46762](https://github.com/moby/moby/pull/46762) and [issue #47532](https://github.com/moby/moby/issues/47532); [Docker seccomp profiles](https://docs.docker.com/engine/security/seccomp/).
+- [CVE-2024-22017](https://bugzilla.redhat.com/show_bug.cgi?id=2265727): setuid() does not drop all privileges due to io_uring (Node.js).
+- PostgreSQL, [PostgreSQL 18 released](https://www.postgresql.org/about/news/postgresql-18-released-3142/) and [io_method](https://www.postgresql.org/docs/18/runtime-config-resource.html#GUC-IO-METHOD).
+- libuv, [ChangeLog](https://github.com/libuv/libuv/blob/v1.x/ChangeLog) and [src/unix/linux.c](https://github.com/libuv/libuv/blob/v1.x/src/unix/linux.c).
+- Netty, [4.2.0 release notes](https://netty.io/news/2025/04/03/4-2-0.html).
+- RocksDB, [Asynchronous IO in RocksDB](https://rocksdb.org/blog/2022/10/07/asynchronous-io-in-rocksdb.html) (2022).
+- Seastar, [reactor_backend.cc](https://github.com/scylladb/seastar/blob/master/src/core/reactor_backend.cc); TigerBeetle, [src/io/linux.zig](https://github.com/tigerbeetle/tigerbeetle/blob/main/src/io/linux.zig).
+- M. Jasny, M. El-Hindi, T. Ziegler, V. Leis, C. Binnig, [io_uring for High-Performance DBMSs: When and How to Use It](https://arxiv.org/abs/2512.04859) (2025).
+- OpenJDK Loom: io_uring poller prototype discussion on [loom-dev](https://mail.openjdk.org/pipermail/loom-dev/).
+- Our measurements: [scripts/experiments/async-io](https://github.com/anujkumarpateldev/software-components-handbook/tree/main/scripts/experiments/async-io) (raw-ring client, batch and SQPOLL benchmark, fio disk runs, io_uring and epoll echo servers, bpftrace system-call counts, Netty transports, fdinfo and tracepoint captures).

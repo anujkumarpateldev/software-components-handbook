@@ -1,0 +1,29 @@
+pos:	0
+flags:	02000002
+mnt_id:	17
+ino:	69312
+SqMask:	0xfff
+SqHead:	166830
+SqTail:	166830
+CachedSqHead:	166830
+CqMask:	0x3fff
+CqHead:	333654
+CqTail:	333656
+CachedCqTail:	333656
+SQEs:	0
+CQEs:	2
+ 5974: user_data:216176806498140166, res:64, flag:0
+ 5975: user_data:144115188075855877, res:64, flag:3aa0003
+SqThread:	-1
+SqThreadCpu:	-1
+SqTotalTime:	0
+SqWorkTime:	0
+UserFiles:	0
+UserBufs:	0
+PollList:
+  op=27, task_works=0
+  op=13, task_works=0
+  op=27, task_works=0
+  op=27, task_works=0
+CqOverflowList:
+NAPI:	disabled
