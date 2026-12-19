@@ -430,3 +430,20 @@ path.fx-head.res { fill: var(--good); }
 .fx-guide { stroke: var(--line2); stroke-width: 1; stroke-dasharray: 2 4; }
 .fx-part.filter .fx-title { font-size: 13.5px; }
 .fx-part.filter.fwd .fx-box { stroke: var(--accent); stroke-width: 2; }
+
+/* ---------- AI assistant (public/ai-assistant.js) ---------- */
+ai-page-assistant {
+  --aia-accent: var(--accent); --aia-accent-soft: var(--code-bg); --aia-on-accent: #fff;
+  --aia-bg: var(--card); --aia-bg-alt: var(--panel); --aia-text: var(--fg); --aia-muted: var(--muted);
+  --aia-border: var(--line2); --aia-bubble: var(--panel); --aia-code-bg: var(--code-bg); --aia-error: var(--bad);
+  --aia-shadow: 0 6px 0 var(--shadow), 0 12px 32px rgba(0,0,0,.16);
+  --aia-font: var(--font);
+}
+[data-theme='dark'] ai-page-assistant { --aia-on-accent: #1a1511; }
+ai-page-assistant .aia-fab, ai-page-assistant .aia-selection-btn { font-weight: 800; }
+/* Keep the chat button clear of the read-aloud player. */
+body:has(.ra-player) ai-page-assistant .aia-fab { bottom: 84px; }
+.ai-hero-btn { display: inline-flex; align-items: center; gap: 6px; border: none; background: rgba(255,255,255,.92); color: #2b2118; border-radius: 99px; padding: 3px 14px 3px 10px; font: 800 12.5px var(--font); cursor: pointer; box-shadow: 0 3px 0 rgba(0,0,0,.12); }
+.ai-hero-btn:hover { background: #fff; }
+.th-meta .ai-hero-btn span { background: none; padding: 0; }
+@media print { ai-page-assistant, .ai-hero-btn { display: none !important; } }
