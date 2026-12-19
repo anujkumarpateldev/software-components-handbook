@@ -1,0 +1,10 @@
+echo_epoll: req/s 202282  p50 234 us  p99 456 us  p99.9 636 us  (conns 50, idle 0, msg 64 B)
+    @calls[232]: 15153
+    @calls[0]: 744765
+    @calls[1]: 744765
+    @total: 1504683
+    syscalls per request: 1.860
+uring_echo: req/s 155662  p50 319 us  p99 451 us  p99.9 592 us  (conns 50, idle 0, msg 64 B)
+    @calls[426]: 15957
+    @total: 15957
+    syscalls per request: 0.026

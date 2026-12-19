@@ -152,9 +152,11 @@ categories:
         updated: 2026-12-17
       - id: async-io
         name: Async I/O and io_uring
-        summary: Completion-based I/O (the proactor model), io_uring's shared rings, Windows IOCP, and why it is faster than readiness for disks and many small calls.
-        status: planned
+        summary: Completion-based I/O (the proactor model) down to the kernel, io_uring's shared rings, SQPOLL, worker threads and zero-copy, measured against epoll and libaio, and why security teams turn it off.
+        status: drafting
         wave: 2
+        minutes: 60
+        updated: 2026-12-19
       - id: concurrency-models
         name: Threads, Processes and Concurrency Models
         summary: Thread per request, prefork, worker pools, green and virtual threads, goroutines and actors, with what each costs in memory and context switches.

@@ -1,0 +1,5 @@
+# sudo bpftrace on io_uring tracepoints for 2 s, uring_echo serving 3 busy clients (64-byte ping-pong)
+@async_work: 0          # io_uring_queue_async_work: requests handed to io-wq worker threads
+@complete: 448635       # io_uring_complete: CQEs posted
+@submit[SEND]: 215637   # io_uring_submit_req: only SENDs are submitted; the multishot RECVs were submitted once per connection
+@task_add: 24           # io_uring_task_add: task_work queued from wakeups

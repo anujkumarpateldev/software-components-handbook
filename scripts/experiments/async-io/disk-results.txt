@@ -1,0 +1,9 @@
+psync-qd1                  IOPS     23652  avg      42 us  p99      68 us  usr   2.1%  sys  31.9%  ctx   354552
+psync-16threads            IOPS    121095  avg     132 us  p99     259 us  usr   0.7%  sys   6.1%  ctx  1836027
+libaio-qd32                IOPS    205331  avg     154 us  p99     289 us  usr   8.0%  sys  42.7%  ctx    96000
+io_uring-qd1               IOPS     24018  avg      29 us  p99      52 us  usr   2.7%  sys  32.2%  ctx   360059
+io_uring-qd32              IOPS    216808  avg     145 us  p99     230 us  usr   7.3%  sys  42.4%  ctx   100925
+io_uring-qd32-fixed        IOPS    206527  avg     153 us  p99     261 us  usr   7.0%  sys  41.5%  ctx    96286
+io_uring-qd32-sqpoll       IOPS    190474  avg     168 us  p99     317 us  usr  99.7%  sys   0.0%  ctx       23
+buffered-libaio-qd32           IOPS     20326  avg    1525 us  usr   1.5%  sys  34.9%  ctx   101138
+buffered-io_uring-qd32           IOPS    125200  avg     251 us  usr   4.2%  sys  53.0%  ctx    18785
